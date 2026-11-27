@@ -7,6 +7,7 @@ import io
 import json
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from remove_ai_watermarks.cli import main
 from remove_ai_watermarks.metadata import C2PA_UUID, KLING_SEI_TAG
+from remove_ai_watermarks.video import VIDEO_VISIBLE_MARKS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -684,7 +686,7 @@ class TestVideoMetadataApi:
 
         result = remove_video_metadata(source, tmp_path / name)
 
-        assert bool(flagged) == bool({"aigc_label", "app_provenance"} & set(result.detected))
+        assert bool(flagged) == bool({"aigc_label", "app_provenance", "app_aigc"} & set(result.detected))
         assert (KLING_SEI_TAG in data) == ("kling_sei" in result.detected)
         assert result.remaining == {}
         cleaned = result.output.read_bytes()
@@ -757,6 +759,102 @@ class TestVideoMetadataApi:
         before = frame_hashes(source)
         assert before
         assert frame_hashes(result.output) == before
+
+    def test_structural_stbl_sei_walker_detects_late_video_sei_and_preserves_audio_and_slice_bytes(
+        self,
+        tmp_path: Path,
+    ):
+        import struct
+
+        from remove_ai_watermarks._internal import isobmff
+        from remove_ai_watermarks.video import inspect_video_metadata, remove_video_metadata
+
+        def fullbox(btype: bytes, payload: bytes, version_flags: int = 0) -> bytes:
+            return _box(btype, struct.pack(">I", version_flags) + payload)
+
+        def build_two_track_mp4(*, include_late_video_sei: bool) -> tuple[bytes, int, int, int | None]:
+            # Video sample 0: 1.2 MiB IDR slice NAL (nal_type=5, NOT SEI) containing KLING_SEI_TAG in slice bytes
+            idr_body = b"\x65" + b"\x22" * (1200 * 1024) + KLING_SEI_TAG + b"\x22" * 64
+            vid_sample_0 = struct.pack(">I", len(idr_body)) + idr_body
+            # Audio chunk: raw audio packet containing KLING_SEI_TAG verbatim
+            aud_sample_0 = b"\xff\xf1\x50\x80" + KLING_SEI_TAG + b"\xaa" * 32
+            # Optional video sample 1 (> 1.2 MiB into mdat): H.264 SEI NAL (nal_type=6) with custom UUID + KLING_SEI_TAG
+            custom_uuid = bytes.fromhex("112233445566778899aabbccddeeff00")
+            custom_msg = b"\x05\x14" + custom_uuid + b"vend"
+            kling_msg = b"\x05\x19" + KLING_SEI_TAG + b"\x00"
+            sei_rbsp = b"\x06" + custom_msg + kling_msg + b"\x80"
+            vid_sample_1 = struct.pack(">I", len(sei_rbsp)) + sei_rbsp
+
+            mdat_payload = vid_sample_0 + aud_sample_0 + (vid_sample_1 if include_late_video_sei else b"")
+            mdat_data_off = len(_MP4_FTYP) + 8
+            v0_off = mdat_data_off
+            a0_off = v0_off + len(vid_sample_0)
+            v1_off = a0_off + len(aud_sample_0) if include_late_video_sei else None
+
+            avcc = _box(b"avcC", b"\x01\x64\x00\x1f\xff")  # byte 4 & 0x03 == 3 -> 4-byte NAL lengths
+            avc1 = _box(b"avc1", b"\x00" * 78 + avcc)
+            v_stsd = fullbox(b"stsd", struct.pack(">I", 1) + avc1)
+            v_sizes = [len(vid_sample_0)] + ([len(vid_sample_1)] if include_late_video_sei else [])
+            v_offs = [v0_off] + ([v1_off] if v1_off is not None else [])
+            v_stsc = fullbox(b"stsc", struct.pack(">IIII", 1, 1, 1, 1))
+            v_stsz = fullbox(b"stsz", struct.pack(f">II{len(v_sizes)}I", 0, len(v_sizes), *v_sizes))
+            v_stco = fullbox(b"stco", struct.pack(f">I{len(v_offs)}I", len(v_offs), *v_offs))
+            v_trak = _box(
+                b"trak",
+                _box(
+                    b"mdia",
+                    fullbox(b"hdlr", b"\x00\x00\x00\x00vide" + b"\x00" * 12)
+                    + _box(b"minf", _box(b"stbl", v_stsd + v_stsc + v_stsz + v_stco)),
+                ),
+            )
+
+            mp4a = _box(b"mp4a", b"\x00" * 28)
+            a_stsd = fullbox(b"stsd", struct.pack(">I", 1) + mp4a)
+            a_stsc = fullbox(b"stsc", struct.pack(">IIII", 1, 1, 1, 1))
+            a_stsz = fullbox(b"stsz", struct.pack(">III", 0, 1, len(aud_sample_0)))
+            a_stco = fullbox(b"stco", struct.pack(">II", 1, a0_off))
+            a_trak = _box(
+                b"trak",
+                _box(
+                    b"mdia",
+                    fullbox(b"hdlr", b"\x00\x00\x00\x00soun" + b"\x00" * 12)
+                    + _box(b"minf", _box(b"stbl", a_stsd + a_stsc + a_stsz + a_stco)),
+                ),
+            )
+            raw = _MP4_FTYP + _box(b"mdat", mdat_payload) + _box(b"moov", v_trak + a_trak)
+            idr_tag_off = v0_off + 4 + idr_body.index(KLING_SEI_TAG)
+            aud_tag_off = a0_off + aud_sample_0.index(KLING_SEI_TAG)
+            sei_tag_off = (v1_off + 4 + sei_rbsp.index(KLING_SEI_TAG)) if v1_off is not None else None
+            return raw, idr_tag_off, aud_tag_off, sei_tag_off
+
+        # 1. Decoy bytes in IDR slice and audio track ONLY -> NOT detected as kling_sei, NOT scrubbed
+        decoy_bytes, *_ = build_two_track_mp4(include_late_video_sei=False)
+        decoy_mp4 = tmp_path / "decoy_only.mp4"
+        decoy_mp4.write_bytes(decoy_bytes)
+        assert "kling_sei" not in inspect_video_metadata(decoy_mp4).markers
+        res_decoy = remove_video_metadata(decoy_mp4, tmp_path / "decoy_clean.mp4")
+        assert res_decoy.output.read_bytes() == decoy_bytes
+
+        # 2. Late video SEI past 1.2 MiB + decoys in IDR slice & audio -> detected, and ONLY SEI tag is blanked!
+        late_bytes, idr_off2, aud_off2, sei_off2 = build_two_track_mp4(include_late_video_sei=True)
+        assert sei_off2 is not None
+        assert sei_off2 > 1200 * 1024
+        late_mp4 = tmp_path / "late_sei.mp4"
+        late_mp4.write_bytes(late_bytes)
+        assert "kling_sei" in inspect_video_metadata(late_mp4).markers
+
+        sei_scan = isobmff.scan_isobmff_video_sei(late_mp4)
+        assert sei_scan.has_parsed_tracks is True
+        assert sei_scan.kling_tag_offsets == (sei_off2,)
+        assert "112233445566778899aabbccddeeff00" in sei_scan.unregistered_uuids
+
+        res_late = remove_video_metadata(late_mp4, tmp_path / "late_clean.mp4")
+        cleaned_late = res_late.output.read_bytes()
+        assert res_late.remaining == {}
+        assert cleaned_late[idr_off2 : idr_off2 + len(KLING_SEI_TAG)] == KLING_SEI_TAG
+        assert cleaned_late[aud_off2 : aud_off2 + len(KLING_SEI_TAG)] == KLING_SEI_TAG
+        assert cleaned_late[sei_off2 : sei_off2 + len(KLING_SEI_TAG)] == b" " * len(KLING_SEI_TAG)
+        assert "kling_sei" not in inspect_video_metadata(res_late.output).markers
 
     def test_default_output_preserves_source(self, tmp_path: Path):
         from remove_ai_watermarks.video import remove_video_metadata
@@ -843,6 +941,47 @@ class TestVideoMetadataApi:
         assert _VIDEO_PAYLOAD in cleaned
         assert _TC260_AIGC not in cleaned
         assert b'"product":"doubao"' not in cleaned
+
+    def test_inspects_and_removes_capcut_ai_metadata_in_late_quicktime_moov_meta(self, tmp_path: Path):
+        from remove_ai_watermarks.video import identify_video, inspect_video_metadata, remove_video_metadata
+
+        media_payload = b"x" * (1024 * 1024 + 64)
+        capcut_ai_json = (
+            b'{"data":{"editType":"default","is_ai_lyric":0,"is_use_ai_video_generation":1,'
+            b'"is_use_vc_sing_clone":1,"is_use_voice_clone":"0","product":"vicut"},'
+            b'"source_platform":"desktop","source_type":"vicut"}'
+        )
+        keys = _box(
+            b"keys",
+            b"\x00\x00\x00\x00" + (1).to_bytes(4, "big") + _metadata_key(b"com.apple.quicktime.artwork"),
+        )
+        ilst = _box(b"ilst", _metadata_value(1, capcut_ai_json))
+        meta = _quicktime_meta(_hdlr(b"mdta"), keys, ilst)
+        source = tmp_path / "source.mov"
+        source.write_bytes(_MP4_FTYP + _box(b"mdat", media_payload) + _box(b"moov", meta))
+
+        inspected = inspect_video_metadata(source)
+        assert inspected.has_ai_metadata is True
+        assert inspected.markers == {"app_aigc": "App AIGC disclosure (ByteDance CapCut AI)"}
+
+        identified = identify_video(source, check_visible=False)
+        assert identified.is_ai_generated is True
+        assert identified.platform == "ByteDance CapCut AI"
+
+        result = remove_video_metadata(source, tmp_path / "clean.mov")
+        cleaned = result.output.read_bytes()
+        assert result.detected == {"app_aigc": "App AIGC disclosure (ByteDance CapCut AI)"}
+        assert result.remaining == {}
+        assert len(cleaned) == source.stat().st_size
+        assert media_payload in cleaned
+        assert capcut_ai_json not in cleaned
+
+        plain_capcut_json = capcut_ai_json.replace(b'"is_use_ai_video_generation":1', b'"is_use_ai_video_generation":0')
+        plain_meta = _quicktime_meta(_hdlr(b"mdta"), keys, _box(b"ilst", _metadata_value(1, plain_capcut_json)))
+        plain_source = tmp_path / "plain.mov"
+        plain_source.write_bytes(_MP4_FTYP + _box(b"mdat", media_payload) + _box(b"moov", plain_meta))
+        assert inspect_video_metadata(plain_source).has_ai_metadata is False
+        assert identify_video(plain_source, check_visible=False).is_ai_generated is None
 
     def test_inspects_native_tc260_in_quicktime_mdir_metadata_list(self, tmp_path: Path):
         # The second Doubao iOS variant: a QuickTime metadata list under
@@ -1128,7 +1267,31 @@ class TestVideoProvenanceApi:
         assert report.visible_mark == "sora"
         assert report.visible_detected_frames == 5
         assert report.total_frames == 5
-        assert tuple(VIDEO_VISIBLE_MARKS) == ("sora", "veo", "seedance", "doubao", "dola", "hailuo", "vidu", "kling")
+        assert tuple(VIDEO_VISIBLE_MARKS) == (
+            "sora",
+            "veo",
+            "dreamina",
+            "jimeng",
+            "jimeng_pill",
+            "seedance",
+            "doubao",
+            "dola",
+            "hailuo",
+            "vidu",
+            "wan",
+            "qwen",
+            "yuanbao",
+            "baidu",
+            "runninghub",
+            "microsoft",
+            "pixverse",
+            "luma",
+            "heygen",
+            "sync_labs",
+            "tiktok_ai",
+            "generic_ai_label",
+            "kling",
+        )
 
     def test_reports_unknown_instead_of_clean(self, tmp_path: Path):
         from remove_ai_watermarks.video import identify_video
@@ -1185,6 +1348,71 @@ class TestVideoMetadataCli:
 
 
 class TestVideoProvenanceCli:
+    @pytest.mark.parametrize(
+        "algorithm",
+        ["io.iscc.v0", "com.adobe.icn.dense", "com.microsoft.invismark.1", "com.adobe.flowmark.A"],
+    )
+    def test_soft_binding_declaration_alone_is_not_ai_origin(self, tmp_path: Path, algorithm: str):
+        from remove_ai_watermarks.video import identify_video
+
+        source = tmp_path / "binding.mp4"
+        source.write_bytes(_MP4_FTYP + _box(b"uuid", C2PA_UUID + algorithm.encode()))
+        report = identify_video(source, check_visible=False)
+        assert report.has_ai_metadata is True
+        assert report.is_ai_generated is None
+        assert report.confidence == "unknown"
+        assert report.platform is None
+
+    @pytest.mark.parametrize("key", ["soft_binding", "soft_binding_algorithm", "soft_binding_value"])
+    def test_soft_binding_fields_preserve_an_independent_ai_claim(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+    ):
+        from remove_ai_watermarks.video import identify_video
+
+        source = tmp_path / "binding.mp4"
+        source.write_bytes(_MP4_FTYP)
+        markers = {key: "opaque binding", "source_type": "trainedAlgorithmicMedia"}
+        monkeypatch.setattr("remove_ai_watermarks.metadata.get_ai_metadata", lambda _path: markers)
+        assert identify_video(source, check_visible=False).is_ai_generated is True
+        markers.pop("source_type")
+        report = identify_video(source, check_visible=False)
+        assert report.is_ai_generated is None
+        assert not any("signed by" in caveat for caveat in report.caveats)
+
+    def test_ambiguous_fingerprint_label_is_not_a_watermark_hint(self, tmp_path: Path):
+        from remove_ai_watermarks.video import identify_video
+
+        source = tmp_path / "fingerprint.mp4"
+        source.write_bytes(_MP4_FTYP + _box(b"uuid", C2PA_UUID + b"ai.trufo.pawprint.fingerprint"))
+        report = identify_video(source, check_visible=False)
+        assert report.invisible_watermark_hints == ()
+
+    def test_byte_scan_preserves_watermark_labels_with_commas(self, tmp_path: Path):
+        from remove_ai_watermarks.video import identify_video
+
+        source = tmp_path / "seal.mp4"
+        source.write_bytes(_MP4_FTYP + _box(b"uuid", C2PA_UUID + b"me.reconize.videoseal.1"))
+        report = identify_video(source, check_visible=False)
+        assert len(report.invisible_watermark_hints) == 1
+        assert "VideoSeal" in report.invisible_watermark_hints[0]
+
+    @pytest.mark.parametrize("as_json", [False, True])
+    def test_invisible_hints_are_explicit_without_a_pixel_verdict(self, tmp_path: Path, as_json: bool):
+        source = tmp_path / "seal.mp4"
+        source.write_bytes(_MP4_FTYP + _box(b"uuid", C2PA_UUID + b"com.microsoft.invismark.1"))
+        args = ["video", "identify", str(source), "--no-visible"]
+        if as_json:
+            args.append("--json")
+        result = CliRunner().invoke(main, args)
+        assert result.exit_code == 0, result.output
+        if as_json:
+            payload = json.loads(result.output)
+            assert payload["invisible_watermark_hints"] == ["Microsoft InvisMark"]
+            assert any("not a pixel detection" in caveat for caveat in payload["caveats"])
+        else:
+            assert "Invisible watermark hints: Microsoft InvisMark" in result.output
+            assert "not a pixel detection" in result.output
+
     def test_json_metadata_report(self, tmp_path: Path):
         source = _video_with_c2pa(tmp_path / "source.mp4")
 
@@ -1338,14 +1566,15 @@ class TestVideoAllApi:
         from remove_ai_watermarks import video
         from remove_ai_watermarks.video import remove_video_all
 
-        source = _video_with_tc260_ebml(tmp_path / "source.webm")
+        source = tmp_path / "source.wmv"
+        source.write_bytes(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11")
         monkeypatch.setattr(
             video,
             "remove_video_visible",
             lambda *_args, **_kwargs: pytest.fail("visible scan must not start"),
         )
 
-        with pytest.raises(ValueError, match="requires one of"):
+        with pytest.raises(ValueError, match="Unsupported video format"):
             remove_video_all(source, include_invisible=True)
 
 
@@ -1355,8 +1584,8 @@ class TestVideoAllCli:
 
         assert result.exit_code == 0, result.output
         assert "--invisible" in result.output
-        assert "calibrated lossy regeneration" in result.output
-        assert "video pixels" in result.output
+        assert "selected profile" in result.output
+        assert "video-pixel" in result.output
 
     def test_reports_locally_verified_result(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         from remove_ai_watermarks import video
@@ -1527,7 +1756,7 @@ class TestVideoBatchApi:
         monkeypatch.setattr(video_invisible, "load_video_vae_runtime", fake_load)
         monkeypatch.setattr(video, "remove_video_all", fake_all)
 
-        result = remove_video_batch(directory, include_invisible=True)
+        result = remove_video_batch(directory, include_invisible=True, invisible_profile="synthid")
 
         assert result.processed == 2
         assert load_calls == [("stabilityai/sd-vae-ft-mse", "auto")]
@@ -1554,7 +1783,7 @@ class TestVideoBatchApi:
 
         monkeypatch.setattr(video_invisible, "load_video_vae_runtime", fail_load)
 
-        result = remove_video_batch(directory, include_invisible=True)
+        result = remove_video_batch(directory, include_invisible=True, invisible_profile="synthid")
 
         assert result.failed == 2
         assert load_calls == 1
@@ -1565,6 +1794,79 @@ class TestVideoBatchApi:
 
         with pytest.raises(ValueError, match="must differ"):
             remove_video_batch(tmp_path, tmp_path)
+
+
+@dataclass(frozen=True)
+class _MediaCommandResult:
+    """The two fields the CLI's shared exit contract reads from every media result."""
+
+    output: Path | None
+    remaining_metadata: dict[str, str]
+
+
+# Every media command whose result carries ``remaining_metadata``: (patched library
+# function in ``remove_ai_watermarks.<group>``, CLI words, extra CLI arguments).
+_METADATA_GATED_COMMANDS = [
+    ("remove_audio_all", ["audio", "all"], []),
+    ("remove_video_invisible", ["video", "invisible"], []),
+    ("remove_video_visible", ["video", "visible"], []),
+    ("remove_video_region", ["video", "erase"], ["--region", "0,0,8,8"]),
+    ("remove_video_all", ["video", "all"], []),
+]
+
+
+class TestMediaCommandExitContract:
+    @pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+    @pytest.mark.parametrize(
+        ("function", "words", "extra"),
+        _METADATA_GATED_COMMANDS,
+        ids=[" ".join(command[1]) for command in _METADATA_GATED_COMMANDS],
+    )
+    def test_surviving_ai_metadata_exits_one_in_both_output_modes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        function: str,
+        words: list[str],
+        extra: list[str],
+        as_json: bool,
+    ):
+        """JSON and text output must agree on failure when AI metadata survived."""
+        suffix = ".wav" if words[0] == "audio" else ".mp4"
+        source = tmp_path / f"source{suffix}"
+        source.write_bytes(b"media")
+        output = tmp_path / f"clean{suffix}"
+        survived = _MediaCommandResult(output=output, remaining_metadata={"c2pa_manifest": "present"})
+        monkeypatch.setattr(f"remove_ai_watermarks.{words[0]}.{function}", lambda *_args, **_kwargs: survived)
+
+        args = [*words, str(source), *extra, "-o", str(output)]
+        result = CliRunner().invoke(main, [*args, "--json"] if as_json else args)
+
+        assert result.exit_code == 1, result.output
+        if as_json:
+            assert json.loads(result.output)["remaining_metadata"] == {"c2pa_manifest": "present"}
+        else:
+            assert "1 AI metadata marker(s) survived" in result.output
+
+    @pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+    def test_missing_visible_output_takes_precedence_over_surviving_metadata(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        as_json: bool,
+    ):
+        from remove_ai_watermarks import video
+        from remove_ai_watermarks.cli import EXIT_NO_VISIBLE_MARK
+
+        source = tmp_path / "source.mp4"
+        source.write_bytes(b"media")
+        nothing = _MediaCommandResult(output=None, remaining_metadata={"c2pa_manifest": "present"})
+        monkeypatch.setattr(video, "remove_video_visible", lambda *_args, **_kwargs: nothing)
+
+        args = ["video", "visible", str(source)]
+        result = CliRunner().invoke(main, [*args, "--json"] if as_json else args)
+
+        assert result.exit_code == EXIT_NO_VISIBLE_MARK, result.output
 
 
 class TestVideoBatchCli:
@@ -1706,12 +2008,13 @@ class TestVideoInvisibleApi:
 
         assert result.output == tmp_path / "source_clean.mp4"
 
-    def test_rejects_webm_regeneration(self, tmp_path: Path):
+    def test_rejects_unsupported_container_regeneration(self, tmp_path: Path):
         from remove_ai_watermarks.video import remove_video_invisible
 
-        source = _video_with_tc260_ebml(tmp_path / "source.webm")
+        source = tmp_path / "source.wmv"
+        source.write_bytes(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11")
 
-        with pytest.raises(ValueError, match="requires one of"):
+        with pytest.raises(ValueError, match="Unsupported video format"):
             remove_video_invisible(source)
 
 
@@ -1722,7 +2025,7 @@ class TestVideoInvisibleCli:
         result = runner.invoke(main, ["video", "invisible", "--help"])
 
         assert result.exit_code == 0, result.output
-        assert "calibrated SynthID-removal profile to video pixels" in result.output
+        assert "Regenerate video pixels with an explicitly selected profile" in result.output
 
     def test_reports_completed_removal(
         self,
@@ -2710,7 +3013,8 @@ class TestVideoVisibleEncoding:
 
 
 class TestVideoVisibleFullClip:
-    def test_removes_complete_clip_and_preserves_sequence_and_audio(self, tmp_path: Path):
+    @pytest.mark.parametrize("force_pyav", [False, True])
+    def test_removes_complete_clip_and_preserves_sequence_and_audio(self, tmp_path: Path, monkeypatch, force_pyav):
         from remove_ai_watermarks.metadata import get_ai_metadata
         from remove_ai_watermarks.video import remove_video_all, remove_video_metadata, remove_video_visible
         from remove_ai_watermarks.video_visible import scan_video_marks, stabilize_localizations
@@ -2737,6 +3041,19 @@ class TestVideoVisibleFullClip:
         independent_output = tmp_path / "clean-independent.mp4"
         _write_synthetic_sora_clip(source, source_frames, fps=fps, ffmpeg=ffmpeg)
         _write_synthetic_sora_clip(clean_control, clean_frames, fps=fps, ffmpeg=ffmpeg)
+        if force_pyav:
+            from types import SimpleNamespace
+
+            native_capture = cv2.VideoCapture
+            monkeypatch.setattr(
+                cv2,
+                "VideoCapture",
+                lambda path: (
+                    SimpleNamespace(isOpened=lambda: False, release=lambda: None)
+                    if Path(path) == source
+                    else native_capture(path)
+                ),
+            )
         assert get_ai_metadata(source)
 
         metadata_result = remove_video_metadata(source, metadata_clean)
@@ -2749,6 +3066,9 @@ class TestVideoVisibleFullClip:
             backend="cv2",
             temporal_consistency=False,
         )
+
+        if force_pyav:
+            monkeypatch.setattr(cv2, "VideoCapture", native_capture)
 
         assert metadata_result.remaining == {}
         assert metadata_clean.stat().st_size == source.stat().st_size
@@ -3046,7 +3366,7 @@ class TestVideoVisibleApi:
         )
 
         def fake_scan(_source: Path, marks: tuple[str, ...]):
-            assert marks == ("sora", "veo", "seedance", "doubao", "dola", "hailuo", "vidu", "kling")
+            assert marks == tuple(VIDEO_VISIBLE_MARKS)
             return {
                 "sora": sora_scan,
                 "veo": sora_scan,
@@ -3266,7 +3586,8 @@ class TestVideoVisibleCli:
 
         assert result.exit_code == 0, result.output
         assert "temporally stable" in result.output
-        assert "auto|sora|veo|seedance|doubao|dola|hailuo|vidu|kling" in result.output
+        normalized_help = "".join(result.output.split())
+        assert "auto|" + "|".join(VIDEO_VISIBLE_MARKS) in normalized_help
         assert "--temporal-consistency" in result.output
 
     def test_reports_removed_frames(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -3482,6 +3803,32 @@ class TestYouTubeReencodedSamples:
         report = identify_video(self._DIR / "amazon-bedrock-nova-reel.mp4", check_visible=False)
         assert report.is_ai_generated is True
         assert report.platform == "Amazon Bedrock (Nova)"
+        assert report.invisible_watermark_hints == ("Amazon Nova Reel",)
+
+    @pytest.mark.parametrize(
+        ("algorithm", "has_hint"),
+        [
+            ("me.reconize.videoseal.1", True),
+            ("com.aiwatermark.pixelseal.1", True),
+            ("com.microsoft.invismark.1", True),
+            ("com.microsoft.invismark.10", False),
+            ("io.iscc.v0", False),
+            ("unknown.algorithm.1", False),
+        ],
+    )
+    def test_only_registered_watermark_algorithms_become_hints(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, algorithm: str, has_hint: bool
+    ):
+        from remove_ai_watermarks.video import identify_video
+
+        source = tmp_path / "seal.mp4"
+        source.write_bytes(_MP4_FTYP)
+        monkeypatch.setattr(
+            "remove_ai_watermarks.metadata.get_ai_metadata",
+            lambda _path: {"soft_binding_algorithm": algorithm},
+        )
+        report = identify_video(source, check_visible=False)
+        assert bool(report.invisible_watermark_hints) is has_hint
 
     def test_original_grok_video_is_xai_without_synthid(self):
         from remove_ai_watermarks.video import identify_video
@@ -3511,3 +3858,591 @@ class TestYouTubeReencodedSamples:
         from remove_ai_watermarks.video import _video_markers_claim_ai
 
         assert _video_markers_claim_ai(markers) is expected
+
+
+class TestSignalDiscovery20261027VideoGaps:
+    @pytest.mark.parametrize(
+        ("markers", "expected_platform"),
+        [
+            (
+                {
+                    "claim_generator": "c2pa-rs",
+                    "issuer": "SPRING (SG) PTE. LTD., BytePlus (ByteDance)",
+                    "ai_tool": "Dola",
+                },
+                "ByteDance Dola",
+            ),
+            (
+                {
+                    "claim_generator": "Sync Labs sync-3",
+                    "issuer": "Sync Labs",
+                },
+                "Sync Labs",
+            ),
+            (
+                {
+                    "claim_generator": "c2patool",
+                    "issuer": "TikTok",
+                    "ai_tool": "TikTok Ad Creative Toolbox",
+                },
+                "TikTok Ad Creative Toolbox",
+            ),
+            (
+                {
+                    "claim_generator": "ttc2pa_default_claim_generator",
+                    "issuer": "TikTok",
+                    "source_type": "trainedAlgorithmicMedia (AI-generated)",
+                },
+                "TikTok (C2PA signer)",
+            ),
+            (
+                {
+                    "claim_generator": "c2pa-rs",
+                    "issuer": "BytePlus (ByteDance)",
+                    "app_provenance": "App export provenance (ByteDance Dreamina)",
+                },
+                "ByteDance Dreamina",
+            ),
+            (
+                {
+                    "app_provenance": "App export provenance (ByteDance Doubao)",
+                },
+                "ByteDance Doubao",
+            ),
+            (
+                {
+                    "app_aigc": "App AIGC disclosure (ByteDance CapCut AI)",
+                },
+                "ByteDance CapCut AI",
+            ),
+            (
+                {
+                    "aigc_label": "China AIGC label (TC260)",
+                    "aigc_producer": "001191110108MA01R70K8D10000",
+                },
+                "ByteDance Volcano Engine",
+            ),
+            (
+                {
+                    "aigc_label": "China AIGC label (TC260)",
+                    "aigc_producer": "001191320191MAKHJ19D9J00000",
+                },
+                "Agnes AI",
+            ),
+            (
+                {
+                    "aigc_label": "China AIGC label (TC260)",
+                    "aigc_producer": "00119144030008867405X210003",
+                },
+                "ByteDance Dreamina",
+            ),
+            (
+                {
+                    "workflow": '{"nodes": []}',
+                    "prompt": '{"1": {"class_type": "KSampler"}}',
+                },
+                "Stable Diffusion / local pipeline (Automatic1111, ComfyUI, InvokeAI)",
+            ),
+        ],
+    )
+    def test_video_metadata_platform_supports_newly_discovered_cohorts(
+        self,
+        markers: dict[str, str],
+        expected_platform: str,
+    ):
+        from remove_ai_watermarks.video import _platform_from_video_metadata
+
+        assert _platform_from_video_metadata(markers) == expected_platform
+
+    def test_foreign_tc260_producer_vetoes_non_matching_video_marks(self):
+        from remove_ai_watermarks.video_visible import contradicts_video_provenance
+
+        jimeng = {"aigc_producer": "00119144030008867405X210003"}
+        assert contradicts_video_provenance("hailuo", jimeng)
+        assert contradicts_video_provenance("kling", jimeng)
+        assert contradicts_video_provenance("vidu", jimeng)
+        assert contradicts_video_provenance("veo", jimeng)
+        assert contradicts_video_provenance("sora", jimeng)
+        assert not contradicts_video_provenance("seedance", jimeng)
+        assert not contradicts_video_provenance("dola", jimeng)
+
+        agnes = {"aigc_producer": "001191320191MAKHJ19D9J00000"}
+        for mark in ("sora", "veo", "seedance", "doubao", "dola", "hailuo", "vidu", "kling"):
+            assert contradicts_video_provenance(mark, agnes)
+
+    def test_flat_wall_quantization_noise_does_not_trigger_kling_top_hat_match(self):
+        from remove_ai_watermarks.video_visible import _kling_logo_template, detect_kling_frame
+
+        frame = np.full((1280, 720, 3), 221, dtype=np.uint8)
+        ring = cv2.resize(_kling_logo_template(), (24, 24), interpolation=cv2.INTER_AREA)
+        frame[1236:1260, 560:584] += (ring[:, :, None] > 0).astype(np.uint8) * 2
+
+        detection = detect_kling_frame(frame, frame_index=0)
+        assert detection.confidence == 0.0
+        assert detection.region is None
+
+    def test_dark_text_on_white_ui_card_is_rejected_by_white_label_detectors(self):
+        from remove_ai_watermarks.video_visible import (
+            _hailuo_template,
+            _kling_templates,
+            _white_fraction,
+            detect_hailuo_frame,
+            detect_kling_frame,
+        )
+
+        # A light-mode mobile screen recording has bright white cards and bottom
+        # bars with dark text. The narrow white gaps between dark strokes match
+        # the morphological top-hat template, and the box has >80% white pixels
+        # from the background card, but the strokes are darker than the median.
+        frame = np.full((1920, 1080, 3), 248, dtype=np.uint8)
+        hailuo_strokes = cv2.resize(_hailuo_template(), (302, 50), interpolation=cv2.INTER_AREA)
+        hailuo_alpha = hailuo_strokes[:, :, None].astype(np.float32) / 255.0
+        card = frame[1492:1542, 403:705].astype(np.float32)
+        frame[1492:1542, 403:705] = np.clip(card * (1.0 - hailuo_alpha) + 32.0 * hailuo_alpha, 0, 255).astype(np.uint8)
+
+        kling_strokes = cv2.resize(_kling_templates()[0], (146, 27), interpolation=cv2.INTER_AREA)
+        kling_alpha = kling_strokes[:, :, None].astype(np.float32) / 255.0
+        bar = frame[1840:1867, 785:931].astype(np.float32)
+        frame[1840:1867, 785:931] = np.clip(bar * (1.0 - kling_alpha) + 32.0 * kling_alpha, 0, 255).astype(np.uint8)
+
+        assert _white_fraction(frame[1492:1542, 403:705]) == 0.0
+        assert _white_fraction(frame[1840:1867, 785:931]) == 0.0
+        assert detect_hailuo_frame(frame, frame_index=0).region is None
+        assert detect_kling_frame(frame, frame_index=0).region is None
+
+    def test_unsupported_video_mark_error_lists_every_registered_mark(self, tmp_path):
+        from remove_ai_watermarks.video import VIDEO_VISIBLE_MARKS, remove_video_batch, remove_video_visible
+
+        clip = tmp_path / "clip.mp4"
+        clip.write_bytes(b"")
+        batch_dir = tmp_path / "videos"
+        batch_dir.mkdir()
+
+        with pytest.raises(ValueError, match="Unsupported visible video mark") as single_exc:
+            remove_video_visible(clip, mark="unsupported-mark")
+        with pytest.raises(ValueError, match="Unsupported visible video mark") as batch_exc:
+            remove_video_batch(batch_dir, mark="unsupported-mark")
+
+        for expected in ("auto", *VIDEO_VISIBLE_MARKS):
+            assert expected in str(single_exc.value)
+            assert expected in str(batch_exc.value)
+
+    def test_white_kling_4_mark_over_two_tone_non_white_background_is_detected(self):
+        from remove_ai_watermarks.video_visible import _kling_logo_template, _white_fraction, detect_kling_frame
+
+        # Real KlingAI 4.0 exports place semi-transparent white text over split
+        # backgrounds (e.g. skin/midtone V~165 beside dark hair/shadow V~20),
+        # where patch median < 180 and dark excursion below median exceeds the
+        # thin white strokes' excursion above median.
+        frame = np.full((720, 1280, 3), 165, dtype=np.uint8)
+        frame[665:715, 1110:1185] = 20
+        ring = cv2.resize(_kling_logo_template(), (24, 24), interpolation=cv2.INTER_AREA)
+        ring_alpha = (ring[:, :, None].astype(np.float32) / 255.0) * 0.72
+        roi_logo = frame[678:702, 1126:1150].astype(np.float32)
+        frame[678:702, 1126:1150] = np.clip(roi_logo * (1.0 - ring_alpha) + 255.0 * ring_alpha, 0, 255).astype(np.uint8)
+        overlay = np.zeros_like(frame)
+        cv2.putText(
+            overlay, "KlingAI 4.0", (1154, 697), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 2, cv2.LINE_AA
+        )
+        alpha = (overlay.astype(np.float32) / 255.0) * 0.72
+        frame = np.clip(frame.astype(np.float32) * (1.0 - alpha) + 255.0 * alpha, 0, 255).astype(np.uint8)
+
+        assert _white_fraction(frame[672:706, 1120:1268]) > 0.035
+        detection = detect_kling_frame(frame, frame_index=0)
+        assert detection.region is not None
+        assert detection.confidence >= 0.24
+
+    def test_inspects_and_removes_xai_grok_imagine_isobmff_comment_signature(self, tmp_path: Path):
+        from remove_ai_watermarks.metadata import has_ai_metadata
+        from remove_ai_watermarks.video import identify_video, inspect_video_metadata, remove_video_metadata
+
+        sig_value = b"Signature: " + (b"QUJD" * 30)  # 120 valid base64 chars
+        cmt_item = _box(b"\xa9cmt", _box(b"data", b"\x00\x00\x00\x01\x00\x00\x00\x00" + sig_value))
+        title_item = _box(b"\xa9nam", _box(b"data", b"\x00\x00\x00\x01\x00\x00\x00\x00standard title"))
+        meta = _box(b"meta", b"\x00\x00\x00\x00" + _hdlr(b"mdir") + _box(b"ilst", cmt_item + title_item))
+        big_mdat = _box(b"mdat", b"x" * (4 * 1024 * 1024 + 128))
+        source = tmp_path / "grok_imagine.mp4"
+        source.write_bytes(_MP4_FTYP + big_mdat + _box(b"moov", _box(b"udta", meta)))
+
+        assert has_ai_metadata(source) is True
+        inspected = inspect_video_metadata(source)
+        assert inspected.has_ai_metadata is True
+        assert "xai_signature" in inspected.markers
+
+        identified = identify_video(source, check_visible=False)
+        assert identified.is_ai_generated is True
+        assert identified.platform == "xAI Grok Imagine"
+
+        result = remove_video_metadata(source, tmp_path / "clean.mp4")
+        cleaned = result.output.read_bytes()
+        assert result.remaining == {}
+        assert has_ai_metadata(result.output) is False
+        assert len(cleaned) == source.stat().st_size
+        assert sig_value not in cleaned
+        assert b"standard title" in cleaned
+
+        # Ordinary human comment in \xa9cmt is untouched and not flagged.
+        plain_cmt = _box(b"\xa9cmt", _box(b"data", b"\x00\x00\x00\x01\x00\x00\x00\x00Shot in Kyoto"))
+        plain_meta = _box(b"meta", b"\x00\x00\x00\x00" + _hdlr(b"mdir") + _box(b"ilst", plain_cmt))
+        plain = tmp_path / "plain.mp4"
+        plain.write_bytes(_MP4_FTYP + _box(b"mdat", _VIDEO_PAYLOAD) + _box(b"moov", _box(b"udta", plain_meta)))
+        assert has_ai_metadata(plain) is False
+        assert inspect_video_metadata(plain).has_ai_metadata is False
+
+    @pytest.mark.parametrize(
+        ("extra_keys", "extra_vals"),
+        [
+            (
+                (b"topazcloud_provider", b"description", b"topazcloud", b"topazcloud_application"),
+                (b"Topaz Labs", b"AI-enhanced using Topaz Labs", b"slp-2.6", b"Topaz Cloud"),
+            ),
+            (
+                (b"videoai_provider", b"description", b"videoai", b"videoai_application"),
+                (b"Topaz Labs", b"Vacation clip", b"Enhanced using ganim-1", b"Topaz Video 1.7.1"),
+            ),
+        ],
+    )
+    def test_inspects_and_removes_topaz_isobmff_video_metadata(
+        self,
+        tmp_path: Path,
+        extra_keys: tuple[bytes, ...],
+        extra_vals: tuple[bytes, ...],
+    ):
+        from remove_ai_watermarks.metadata import has_ai_metadata
+        from remove_ai_watermarks.video import identify_video, inspect_video_metadata, remove_video_metadata
+
+        keys = _box(
+            b"keys",
+            b"\x00\x00\x00\x00" + len(extra_keys).to_bytes(4, "big") + b"".join(_metadata_key(k) for k in extra_keys),
+        )
+        ilst = _box(
+            b"ilst",
+            b"".join(_metadata_value(idx, val) for idx, val in enumerate(extra_vals, start=1)),
+        )
+        meta = _box(b"meta", b"\x00\x00\x00\x00" + _hdlr(b"mdta") + keys + ilst)
+        source = tmp_path / "topaz.mp4"
+        source.write_bytes(_MP4_FTYP + _box(b"mdat", _VIDEO_PAYLOAD) + _box(b"moov", _box(b"udta", meta)))
+
+        assert has_ai_metadata(source) is True
+        inspected = inspect_video_metadata(source)
+        assert inspected.has_ai_metadata is True
+
+        identified = identify_video(source, check_visible=False)
+        assert identified.is_ai_generated is True
+        assert identified.platform == "Topaz Labs"
+
+        result = remove_video_metadata(source, tmp_path / "clean.mp4")
+        cleaned = result.output.read_bytes()
+        assert result.remaining == {}
+        assert has_ai_metadata(result.output) is False
+        assert len(cleaned) == source.stat().st_size
+        assert b"Topaz Labs" not in cleaned
+        if b"Vacation clip" in extra_vals:
+            assert b"Vacation clip" in cleaned
+
+
+class TestVideoInvisibleStabilizeKeepFpsAndFourLayerAll:
+    def test_video_invisible_defaults_temporal_stabilize_and_native_fps(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from remove_ai_watermarks import video_invisible
+        from remove_ai_watermarks.video import remove_video_invisible
+
+        source = _video_with_c2pa(tmp_path / "source.mp4")
+        seen_kwargs: list[dict[str, object]] = []
+
+        def fake_regenerate(_src: Path, target: Path, **kwargs: object):
+            seen_kwargs.append(kwargs)
+            target.write_bytes(_MP4_FTYP + _box(b"mdat", _VIDEO_PAYLOAD))
+            fps_arg = kwargs.get("fps")
+            return _regeneration_metrics(fps=30.0 if fps_arg is None else float(fps_arg))
+
+        monkeypatch.setattr(video_invisible, "regenerate_video_candidate", fake_regenerate)
+
+        res_default = remove_video_invisible(source, tmp_path / "default_out.mp4")
+        assert seen_kwargs[-1]["temporal_stabilize"] is True
+        assert seen_kwargs[-1]["fps"] is None
+        assert res_default.fps == 30.0
+
+        res_capped = CliRunner().invoke(
+            main,
+            [
+                "video",
+                "invisible",
+                str(source),
+                "-o",
+                str(tmp_path / "capped_fps_out.mp4"),
+                "--fps",
+                "12",
+            ],
+        )
+        assert res_capped.exit_code == 0, res_capped.output
+        assert seen_kwargs[-1]["fps"] == 12.0
+        assert seen_kwargs[-1]["temporal_stabilize"] is True
+        assert "12 fps" in res_capped.output
+
+    def test_video_all_with_audio_invisible_updates_audio_status_and_processes_tracks(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from remove_ai_watermarks import audio, video, video_audio, video_invisible
+        from remove_ai_watermarks.video import VideoAudioStatus, remove_video_all
+
+        source = _video_with_c2pa(tmp_path / "source.mp4")
+        monkeypatch.setattr(audio, "resolve_audio_profiles", lambda **_kw: ("spectral",))
+        monkeypatch.setattr(
+            video,
+            "remove_video_visible",
+            lambda src, _out, **_kw: SimpleNamespace(
+                source=src,
+                output=None,
+                mark="auto",
+                total_frames=12,
+                detected_frames=0,
+                removed_frames=0,
+                remaining_metadata={},
+            ),
+        )
+        monkeypatch.setattr(
+            video_invisible,
+            "regenerate_video_candidate",
+            lambda _src, target, **_kw: (
+                target.write_bytes(_MP4_FTYP + _box(b"mdat", _VIDEO_PAYLOAD)),
+                _regeneration_metrics(),
+            )[1],
+        )
+        monkeypatch.setattr(
+            video_audio,
+            "stream_inventory",
+            lambda _p: [{"index": 0, "codec_type": "video"}, {"index": 1, "codec_type": "audio"}],
+        )
+
+        def fake_multi_clean(src: Path, dst: Path, **_kw: object) -> object:
+            dst.write_bytes(src.read_bytes())
+            return SimpleNamespace(
+                skipped=False,
+                output=dst,
+                processed_ordinals=(0,),
+                verified_removed=True,
+                streams=(SimpleNamespace(before=SimpleNamespace(watermark_status="detected")),),
+            )
+
+        monkeypatch.setattr(video_audio, "remove_video_audio_all_streams", fake_multi_clean)
+
+        out_clean = tmp_path / "four_layer_clean.mp4"
+        res = remove_video_all(
+            source,
+            out_clean,
+            include_invisible=True,
+            include_audio_invisible=True,
+        )
+        assert res.output == out_clean
+        assert res.invisible_removed is True
+        assert res.remaining_metadata == {}
+        assert res.audio == VideoAudioStatus(stream_action="processed", watermark_status="not_detected")
+        assert res.audio_processed_streams == (0,)
+
+        cli_out = tmp_path / "cli_four_layer.mp4"
+        cli_run = CliRunner().invoke(
+            main,
+            [
+                "video",
+                "all",
+                str(source),
+                "-o",
+                str(cli_out),
+                "--invisible",
+                "--audio-invisible",
+            ],
+        )
+        assert cli_run.exit_code == 0, cli_run.output
+        assert "processed audio stream(s) 0" in cli_run.output
+
+    def test_video_all_audio_status_handles_absent_audio_unverified_sibling_and_preflight(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from remove_ai_watermarks import audio, video, video_audio
+        from remove_ai_watermarks.video import VideoAudioStatus, remove_video_all
+
+        source = _video_with_c2pa(tmp_path / "silent.mp4")
+        monkeypatch.setattr(audio, "resolve_audio_profiles", lambda **_kw: ("spectral",))
+        visible_calls: list[Path] = []
+        monkeypatch.setattr(
+            video,
+            "remove_video_visible",
+            lambda src, _out, **_kw: (
+                visible_calls.append(src),
+                SimpleNamespace(
+                    source=src,
+                    output=None,
+                    mark="auto",
+                    total_frames=6,
+                    detected_frames=0,
+                    removed_frames=0,
+                    remaining_metadata={},
+                ),
+            )[1],
+        )
+
+        # 1. Video with no audio stream must report stream_action="absent" and watermark_status="unverified"
+        monkeypatch.setattr(video_audio, "stream_inventory", lambda _p: [{"index": 0, "codec_type": "video"}])
+        out_silent = tmp_path / "silent_clean.mp4"
+        res_silent = remove_video_all(source, out_silent, include_audio_invisible=True)
+        assert res_silent.audio == VideoAudioStatus(stream_action="absent", watermark_status="unverified")
+
+        # 2. Preflight must reject unsupported 4-channel quad layout BEFORE remove_video_visible runs
+        visible_calls.clear()
+        monkeypatch.undo()
+        monkeypatch.setattr(audio.audio_dac, "is_available", lambda: True)
+        monkeypatch.setattr(
+            video,
+            "remove_video_visible",
+            lambda src, _out, **_kw: (visible_calls.append(src), None)[1],
+        )
+        monkeypatch.setattr(
+            video_audio,
+            "stream_inventory",
+            lambda _p: [
+                {"index": 0, "codec_type": "video"},
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "sample_rate": "48000",
+                    "channels": 4,
+                    "channel_layout": "quad",
+                    "duration": "5.0",
+                },
+            ],
+        )
+        with pytest.raises(ValueError, match="mono or stereo"):
+            remove_video_all(
+                source,
+                tmp_path / "surround_fail.mp4",
+                include_audio_invisible=True,
+                audio_method="dac",
+                audio_force=True,
+            )
+        assert visible_calls == []
+
+    def test_silent_video_without_scipy_atomic_metadata_gate_identify_audio_and_batch_scope(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from remove_ai_watermarks import audio, video, video_audio
+        from remove_ai_watermarks.video import VideoAudioStatus, identify_video, remove_video_all, remove_video_batch
+
+        source = _video_with_c2pa(tmp_path / "clip.mp4")
+
+        # 1. Silent video with include_audio_invisible=True succeeds even when scipy (audio_spectral) is absent
+        monkeypatch.setattr(audio.audio_spectral, "is_available", lambda: False)
+        monkeypatch.setattr(video_audio, "stream_inventory", lambda _p: [{"index": 0, "codec_type": "video"}])
+        monkeypatch.setattr(
+            video,
+            "remove_video_visible",
+            lambda src, _out, **_kw: SimpleNamespace(
+                source=src,
+                output=None,
+                mark="auto",
+                total_frames=6,
+                detected_frames=0,
+                removed_frames=0,
+                remaining_metadata={},
+            ),
+        )
+        silent_out = tmp_path / "silent_no_scipy.mp4"
+        res_silent = remove_video_all(source, silent_out, include_audio_invisible=True)
+        assert res_silent.audio == VideoAudioStatus(stream_action="absent", watermark_status="unverified")
+
+        # 2. Final metadata survival or error in remove_video_all must NOT replace pre-existing destination
+        sentinel = tmp_path / "existing_dest.mp4"
+        sentinel.write_bytes(b"KEEP-EXISTING-MP4-ON-LATE-METADATA-SURVIVAL")
+        monkeypatch.setattr(
+            video,
+            "remove_video_metadata",
+            lambda _src, dst, **_kw: (
+                dst.write_bytes(_MP4_FTYP + _box(b"mdat", _VIDEO_PAYLOAD)),
+                SimpleNamespace(remaining={"c2pa_manifest": "survived"}),
+            )[1],
+        )
+        monkeypatch.setattr(
+            "remove_ai_watermarks.metadata.get_ai_metadata",
+            lambda p: {"c2pa_manifest": "survived"} if p != source else {"c2pa_manifest": "present"},
+        )
+        with pytest.raises(RuntimeError, match="survived"):
+            remove_video_all(source, sentinel)
+        assert sentinel.read_bytes() == b"KEEP-EXISTING-MP4-ON-LATE-METADATA-SURVIVAL"
+
+        # 3. identify_video(check_audio=True) populates audio_streams and recommended_recipe
+        monkeypatch.undo()
+        monkeypatch.setattr(
+            "remove_ai_watermarks.metadata.get_ai_metadata",
+            lambda _p: {"issuer": "Google LLC", "synthid_watermark": "present"},
+        )
+        monkeypatch.setattr(
+            video_audio,
+            "stream_inventory",
+            lambda _p: [{"index": 0, "codec_type": "video"}, {"index": 1, "codec_type": "audio"}],
+        )
+        fake_audio_rep = SimpleNamespace(
+            watermark_status="not_detected",
+            detections=(),
+            caveats=(),
+        )
+        monkeypatch.setattr(audio, "identify_audio", lambda *_a, **_k: fake_audio_rep)
+        rep = identify_video(source, check_visible=False, check_audio=True)
+        assert len(rep.audio_streams) == 1
+        assert rep.recommended_recipe is not None
+        assert "dac" in rep.recommended_recipe
+        assert "allow-unverified" in rep.recommended_recipe
+
+        # 4. VideoBatchItem retains audio_verification_scope and audio_quality_passed without diffusion extra
+        batch_dir = tmp_path / "in_vids"
+        batch_dir.mkdir()
+        (batch_dir / "one.mp4").write_bytes(source.read_bytes())
+        monkeypatch.setattr(
+            "remove_ai_watermarks.video_invisible.load_video_vae_runtime",
+            lambda **_kw: object(),
+        )
+        monkeypatch.setattr(
+            video,
+            "remove_video_all",
+            lambda src, dst, **_kw: (
+                Path(dst).write_bytes(_MP4_FTYP + _box(b"mdat", _VIDEO_PAYLOAD)),
+                video.VideoAllResult(
+                    source=Path(src),
+                    output=Path(dst),
+                    visible_mark=None,
+                    total_frames=6,
+                    visible_detected_frames=0,
+                    visible_removed_frames=0,
+                    detected_metadata={"synthid_watermark": "present"},
+                    remaining_metadata={},
+                    invisible_removed=True,
+                    invisible_profile="synthid",
+                    audio_status=VideoAudioStatus(stream_action="processed", watermark_status="not_detected"),
+                    audio_processed_streams=(0,),
+                    audio_verification_scope=("audioseal",),
+                    audio_quality_passed=True,
+                ),
+            )[1],
+        )
+        b_res = remove_video_batch(
+            batch_dir,
+            tmp_path / "out_vids",
+            include_invisible=True,
+            include_audio_invisible=True,
+        )
+        assert b_res.items[0].audio_verification_scope == ("audioseal",)
+        assert b_res.items[0].audio_quality_passed is True

@@ -1,10 +1,11 @@
 """The shared two-stage regeneration recipe: a profile global stage plus the Z-Image face stage.
 
 Every removal profile implements this base rather than another profile:
-``qwen-zimage``, ``sdxl-zimage`` and ``chroma-zimage`` each own one global regeneration stage, and a
-future profile (a Flux 2 pass, for instance) plugs in the same way. Everything
-here is shared verbatim, so the face stage, sizing, compositing, the prompt
-cache, and the run orchestration cannot silently diverge between profiles.
+``qwen-zimage``, ``qwen21-zimage``, ``sdxl-zimage`` and ``chroma-zimage`` each own one
+global regeneration stage, and a future profile (a Flux 2 pass, for instance) plugs in
+the same way. Everything here is shared verbatim, so the face stage, sizing,
+compositing, the prompt cache, and the run orchestration cannot silently diverge
+between profiles.
 """
 
 # DiffSynth, torch, transformers, and cv2 expose mostly untyped tensor/array APIs.
@@ -26,6 +27,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypedDict
 import numpy as np
 from PIL import Image
 
+from remove_ai_watermarks._internal.utils import model_cache_dir
 from remove_ai_watermarks._internal.watermark_profiles import resolve_seed
 
 if TYPE_CHECKING:
@@ -413,6 +415,21 @@ def composite_face(base: np.ndarray, detail: np.ndarray, mask: np.ndarray, *, fe
     return np.clip(np.rint(merged), 0, 255).astype(np.uint8)
 
 
+def _match_face_tone(base: np.ndarray, detail: np.ndarray) -> np.ndarray:
+    """Keep regenerated texture while matching the global crop's smooth RGB tone."""
+    import cv2
+
+    # The two independently regenerated stages can disagree on skin color. A
+    # feathered mask only spreads that disagreement into a colored jaw/neck patch.
+    # Take the low-frequency correction from the already regenerated global stage,
+    # never from the original pixels that may still carry an invisible watermark.
+    detail_float = detail.astype(np.float32)
+    residual = base.astype(np.float32) - detail_float
+    sigma = max(1.0, min(base.shape[:2]) / 32.0)
+    correction = cv2.GaussianBlur(residual, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    return np.clip(np.rint(detail_float + correction), 0, 255).astype(np.uint8)
+
+
 def _expanded_box(
     box: tuple[int, int, int, int],
     image_size: tuple[int, int],
@@ -434,16 +451,7 @@ def _expanded_box(
     )
 
 
-def _model_cache_dir() -> Path:
-    """Where this library persists downloaded and derived model assets.
-
-    ``HF_HOME`` comes first because on a scale-to-zero runner it is the one path
-    mounted persistently; anything under a container-local cache is re-derived on
-    every request, which defeats both the YuNet download and the prompt cache.
-    """
-    root = os.environ.get("HF_HOME") or os.environ.get("XDG_CACHE_HOME")
-    base = Path(root) if root else Path.home() / ".cache"
-    return base / "remove-ai-watermarks"
+_model_cache_dir = model_cache_dir
 
 
 def _yunet_model_path() -> Path:
@@ -894,6 +902,25 @@ class TwoStageZImagePipeline:
         """Reconstruct source pixels through the profile's already loaded VAE."""
         raise NotImplementedError(f"{type(self).__name__} does not expose a VAE donor for verified text restoration")
 
+    def _prepare_regeneration(
+        self, image: Image.Image, *, tile: bool, text_manifest: VerifiedTextManifest | None
+    ) -> Any:
+        """Validate an optional extension and freeze its per-request context."""
+        return None
+
+    def _finish_regeneration(
+        self,
+        image: Image.Image,
+        result: Image.Image,
+        boxes: list[tuple[int, int, int, int]],
+        *,
+        strength: float,
+        seed: int | None,
+        context: Any,
+    ) -> Image.Image:
+        """Finish an optional extension after the shared face stage."""
+        return result
+
     @staticmethod
     def _detail_size(
         crop_size: tuple[int, int],
@@ -950,7 +977,7 @@ class TwoStageZImagePipeline:
             base_crop = base[cy1:cy2, cx1:cx2]
             base[cy1:cy2, cx1:cx2] = composite_face(
                 base_crop,
-                np.asarray(detailed),
+                _match_face_tone(base_crop, np.asarray(detailed)),
                 crop_mask,
                 feather=10,
             )
@@ -966,12 +993,12 @@ class TwoStageZImagePipeline:
         tile_size: int = 1024,
         tile_overlap: int = 128,
         text_manifest: VerifiedTextManifest | None = None,
-        fidelity_anchor: bool = False,
     ) -> Image.Image:
         """Execute global regeneration and masked face repair."""
         if text_manifest is not None and tile:
             raise ValueError("Verified text restoration is not calibrated with tiled diffusion")
         self._require_cuda()
+        context = self._prepare_regeneration(image, tile=tile, text_manifest=text_manifest)
         seed = resolve_seed(seed)
         donor = None
         if text_manifest is not None:
@@ -1009,25 +1036,12 @@ class TwoStageZImagePipeline:
                 strength=face_strength,
                 seed=seed,
             )
+        result = self._finish_regeneration(image, result, boxes, strength=global_strength, seed=seed, context=context)
         if text_manifest is None:
             return result
         if donor is None:
             raise RuntimeError("Verified text restoration requires a VAE donor")
-        from remove_ai_watermarks._internal.text_restoration import (
-            blend_fidelity_anchor,
-            restore_verified_text,
-        )
+        from remove_ai_watermarks._internal.text_restoration import restore_verified_text
 
-        # The anchor is OFF by default since 0.27.1: blending 15% of the Qwen-VAE
-        # donor ACROSS THE WHOLE FRAME returned detector-visible OpenAI SynthID on
-        # poster-scale manifests (official Content Provenance API, 2026-08-19:
-        # detected x6 with the anchor, clean x6 without it, base clean throughout;
-        # see docs/text-protection-research.md). ``fidelity_anchor=True`` keeps the
-        # 0.27.0 research behavior for reproduction.
-        if fidelity_anchor:
-            self._progress("Blending the Qwen-VAE fidelity anchor...")
-            anchor = blend_fidelity_anchor(result, donor)
-        else:
-            anchor = result
         self._progress(f"Restoring {len(text_manifest.lines)} verified text lines...")
-        return restore_verified_text(image, anchor, donor, text_manifest.lines)
+        return restore_verified_text(image, result, donor, text_manifest.lines)

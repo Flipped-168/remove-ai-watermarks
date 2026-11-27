@@ -48,6 +48,7 @@ _SIZE: dict[str, tuple[int, int]] = {
     "liblib_pill": (1152, 1536),
     "samsung": (2048, 1536),
     "jimeng_pill": (1152, 1536),
+    "genspark": (1152, 1536),
 }
 
 
@@ -128,11 +129,16 @@ def _stamp_text_mark(
     # corner side (never centered).
     if cfg.corner in ("br", "tr"):
         x = loc.x + loc.w - gw
-    elif cfg.corner == "bc":
+    elif cfg.corner == "bc" or key == "genspark":
         x = loc.x + (loc.w - gw) // 2
     else:  # bl, tl: flush left
         x = loc.x
-    y = loc.y if cfg.corner in ("tl", "tr") else loc.y + loc.h - gh
+    if cfg.corner in ("tl", "tr"):
+        y = loc.y
+    elif key == "genspark":
+        y = loc.y + (loc.h - gh) // 2
+    else:
+        y = loc.y + loc.h - gh
     x, y = max(0, x), max(0, y)
     if x + gw > w or y + gh > h:
         return None
@@ -274,6 +280,12 @@ def _video_mark_frame(key: str, w: int, h: int) -> np.ndarray:
         tw = max(1, round(tmpl.shape[1] * th / tmpl.shape[0]))
         x, y = w - tw - int(0.045 * w), h - th - int(0.045 * h)
         return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 250)
+    elif key == "dreamina":
+        tmpl = templates["dreamina"]
+        th = max(12, round(short * 0.038))
+        tw = max(14, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = round(short * 0.0185), round(short * 0.0185)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 250)
     elif key == "seedance":
         tmpl, scale, x, y = templates["seedance"], 0.095, int(w * 0.74), int(h * 0.80)
     elif key == "doubao":
@@ -290,6 +302,108 @@ def _video_mark_frame(key: str, w: int, h: int) -> np.ndarray:
         tw = max(1, round(tmpl.shape[1] * th / tmpl.shape[0]))
         x, y = w - tw - round(short * 0.029), h - th - round(short * 0.033)
         return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 250)
+    elif key == "wan":
+        tmpl = templates["wan"]
+        th = max(12, round(short * 0.048))
+        tw = max(16, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = w - tw - round(short * 0.015), h - th - round(short * 0.015)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 250)
+    elif key == "jimeng":
+        tmpl = templates["jimeng"]
+        tw = max(20, round(w * 0.20))
+        th = max(10, round(tmpl.shape[0] * tw / tmpl.shape[1]))
+        x, y = w - tw - round(w * 0.012), h - th - round(h * 0.015)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 245)
+    elif key == "jimeng_pill":
+        tmpl = templates["jimeng_pill"]
+        tw = max(24, round(w * 0.161))
+        th = max(12, round(tmpl.shape[0] * tw / tmpl.shape[1]))
+        x, y = round(w * 0.012), round(h * 0.012)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 245)
+    elif key == "qwen":
+        tmpl = templates["qwen"]
+        th = max(10, round(short * 0.042))
+        tw = max(16, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = w - tw - round(short * 0.020), h - th - round(short * 0.022)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 245)
+    elif key == "yuanbao":
+        tmpl = templates["yuanbao"]
+        th = max(12, round(short * 0.044))
+        tw = max(16, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = w - tw - round(short * 0.015), h - th - round(short * 0.015)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 245)
+    elif key == "baidu":
+        tmpl = templates["baidu"]
+        th = max(12, round(short * 0.046))
+        tw = max(16, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = w - tw - round(w * 0.020), h - th - round(h * 0.015)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 245)
+    elif key == "runninghub":
+        tmpl = templates["runninghub"]
+        tw = max(32, round(w * 0.32))
+        th = max(8, round(tmpl.shape[0] * tw / tmpl.shape[1]))
+        x, y = round(w * 0.008), round(h * 0.008)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 225)
+    elif key == "microsoft":
+        tmpl = templates["microsoft"]
+        long_side = max(w, h)
+        pw = max(24, round(long_side * 0.152))
+        ph = max(8, round(tmpl.shape[0] * pw / tmpl.shape[1]))
+        pad = round(long_side * 0.010)
+        pill = cv2.resize(tmpl, (pw, ph)).astype(np.float32) / 255.0
+        x, y = w - pad - pw, pad
+        out = base.copy()
+        bright = (pill > 0.6)[:, :, None]
+        target = np.where(bright, 245.0, 46.0).astype(np.float32)
+        roi = out[y : y + ph, x : x + pw].astype(np.float32)
+        out[y : y + ph, x : x + pw] = np.clip(roi * 0.08 + target * 0.92, 0, 255).astype(np.uint8)
+        return out
+    elif key == "pixverse":
+        tmpl = templates["pixverse"]
+        th = max(10, round(short * 0.035))
+        tw = max(20, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = w - tw - round(w * 0.035), round(h * 0.038)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 248)
+    elif key == "luma":
+        tmpl = templates["luma"]
+        th = max(18, round(h * 0.110))
+        tw = max(40, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = round(w * 0.058), round(h * 0.040)
+        alpha = (cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0) * 0.42
+        return _composite_light(base, alpha, x, y, 245)
+    elif key == "heygen":
+        tmpl = templates["heygen"]
+        tw = max(32, round(w * 0.22))
+        th = max(18, round(tmpl.shape[0] * tw / tmpl.shape[1]))
+        x, y = w - tw - round(w * 0.055), h - th - round(h * 0.025)
+        alpha = (cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0) * 0.75
+        return _composite_light(base, alpha, x, y, 245)
+    elif key == "sync_labs":
+        tmpl = templates["sync_labs"]
+        th = max(10, round(short * 0.044))
+        tw = max(24, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        x, y = round(w * 0.040), round(h * 0.055)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 248)
+    elif key == "tiktok_ai":
+        tmpl = templates["tiktok_ai"]
+        pw = max(36, round(w * 0.18))
+        tw = max(28, round(pw * 0.84))
+        th = max(10, round(tmpl.shape[0] * tw / tmpl.shape[1]))
+        pad_x = max(3, round((pw - tw) * 0.5))
+        pad_y = max(3, round(th * 0.48))
+        bw, bh = tw + 2 * pad_x, th + 2 * pad_y
+        bx, by = round(w * 0.032), h - bh - round(h * 0.020)
+        out = base.copy()
+        roi = out[by : by + bh, bx : bx + bw].astype(np.float32)
+        out[by : by + bh, bx : bx + bw] = np.clip(roi * 0.45 + 32.0 * 0.55, 0, 255).astype(np.uint8)
+        txt_alpha = cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0
+        return _composite_light(out, txt_alpha, bx + pad_x, by + pad_y, 248)
+    elif key == "generic_ai_label":
+        tmpl = templates["generic_ai_label"]
+        tw = max(24, round(w * 0.172))
+        th = max(10, round(tmpl.shape[0] * tw / tmpl.shape[1]))
+        x, y = w - tw - round(w * 0.012), h - th - round(h * 0.014)
+        return _composite_light(base, cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0, x, y, 245)
     elif key == "kling":
         # The FULL mark: swirl logo left of the text run, flush against the
         # bottom-right EDGE. The font arm is edge-gated (region must reach

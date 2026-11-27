@@ -8,6 +8,7 @@ paths:
   - "uv.lock"
   - "maintain.sh"
   - ".github/workflows/*.yml"
+  - "README.md"
   - "docs/cli.md"
   - "docs/python-api.md"
   - "docs/provider-oracles.md"
@@ -28,7 +29,7 @@ Exit-code and no-signal behavior is a public contract; read the command-line sec
 
 Do not add an option whose only outcome is an error. Model id, step count and CFG are fixed by the profile, so none is a parameter of the CLI, `InvisibleEngine`, or `WatermarkRemover`; if a value cannot vary, delete the knob rather than validating it.
 
-`device` is the deliberate exception: a library parameter (`None`/`"auto"` detect, `"cuda"` pins without detecting, anything else raises at construction), absent from the image-path CLI, and a `--device` flag (cuda, mps, cpu) on `video invisible`, `video all` and `video batch`. `test_device_exists_exactly_where_the_skill_says_it_does` pins that split; do not delete the video flag.
+`device` is the deliberate exception: a library parameter (`None`/`"auto"` detect, `"cuda"` pins without detecting, anything else raises at construction), absent from the image-path CLI, and a `--device` flag (cuda, mps, cpu) on `video invisible`, `video all`, `video batch`, and `video message remove`. `test_device_exists_exactly_where_the_skill_says_it_does` pins that split; do not delete the video flag.
 
 Install hints name the extra that actually makes the command work (`qwen-zimage`, not `diffusion`) and print the command shell-quoted.
 
@@ -38,13 +39,13 @@ Provider verification services and provenance APIs are development-only oracles.
 
 The entry point is `scripts/provider_oracles.py`; workflow, slot schema, surface order and per-surface behavior live in [`docs/provider-oracles.md`](../../docs/provider-oracles.md). Read it before running or changing a provider check.
 
-- Select each named slot explicitly from the gitignored `.oracle-slots.json` and snapshot it into a separate immutable batch manifest. Never commit the slot file.
-- `check-openai` and `check-microsoft` make one submission per call; `run-web` submits each unrecorded row of one prepared manifest once. After a refusal, quota response, transport error, or indeterminate verdict, record the exact response and continue with the next slot or surface as its own command.
+- Select each named slot explicitly from the gitignored `.oracle-slots.json` and snapshot it into a separate immutable batch manifest (`run-web` requires an explicit `ExecutionSlot` on every Playwright surface, anonymous surfaces included). Never commit the slot file.
+- `check-openai`, `check-microsoft`, `check-elevenlabs`, `check-cartesia`, and `check-resemble` make one submission per call; `run-web` submits each unrecorded row of one prepared manifest once (`cartesia-web` runs under `--acknowledge-uploads` without an extra Terms flag and stops immediately as `refused` when Cloudflare Turnstile gates the form). After a refusal, quota response, transport error, or indeterminate verdict, record the exact response and continue with the next slot or surface as its own command, except when `gemini-web` reports an explicit modality-level video/audio quota refusal or an active modality quota-hold file (`status: "active"`) is on record: stop same-modality `gemini-web` account rotation while the hold remains active, keep frozen batches unsubmitted, and reuse exact prior upload-hash verdicts. Pass `--require-clean-media` when preparing clean-control or processed audio/video batches so residual AI metadata and visible marks are rejected and `stream_hashes` are recorded.
 - Deviation from the global rules: do not ask for confirmation before the switch, because anyone doing the task holds standing permission to run the configured checks.
 - Do not add new logins, unbounded retries, or address rotation inside one call; do not walk a prepared route list, and do not merge results from different sessions into one response.
 - Bind every manual result to the exact sanitized upload hash and preserve the provider response verbatim. Keep each surface's verdict separate.
-- Only `gemini-web`, and the `synthid-web` sign-in fallback, use the user's existing real Chrome; every other Web surface uses an isolated Playwright context that never attaches to or copies state from that browser. `synthid-web` terms forbid bulk verification and quota evasion: submit the prepared rows once and never start a sign-in.
-- Credentials never enter a manifest. Proxy URLs and OpenAI keys are read only through a slot's named environment variable (`proxy_url_env`, `api_key_env`); Microsoft resource keys are read into memory through authenticated Azure CLI from the resource identities in `.env`. API transports keep `trust_env=False` and take no `proxy_url_env`.
+- Only `gemini-web`, plus the `synthid-web` and user-authorized `kling-web` sign-in fallbacks, may use the user's existing real Chrome; every other Web surface (`openai-web`, `microsoft-web`, `meta-web`, `cartesia-web`, and initial `synthid-web` / `kling-web` probes) uses an isolated Playwright context that never attaches to or copies state from that browser. `synthid-web` and `kling-web` never start an automatic sign-in.
+- Credentials never enter a manifest. Proxy URLs and OpenAI, ElevenLabs, Cartesia, and Resemble API keys are read only through a slot's named environment variable (`proxy_url_env`, `api_key_env`) or gitignored `.env`; Microsoft resource keys are read into memory through authenticated Azure CLI from the resource identities in `.env`. API transports keep `trust_env=False` and take no `proxy_url_env` (`check-resemble` also redacts any presigned URL query string from `httpx` logs and stored responses). When verifying bit-exact PCM invariance across `ffmpeg -c copy` metadata stripping on MP3, pass `-flags2 +skip_manual` so newly muxed Xing/LAME delay headers do not trim leading samples.
 
 ## Local gate
 
@@ -60,7 +61,7 @@ From a worktree without its own `.venv`, `uv run` imports the package from the m
 
 Keep any research script that needs a cloud GPU account outside this repository; `scripts/` carries no `modal` import, and `test_scripts_carry_no_cloud_gpu_harness` is the canary. Leave only the offline analysis step here, as `scripts/analyze_engine_selection_study.py` is. Do not mechanize the identifier half of the boundary audit in a tracked file: a tracked denylist publishes the strings it exists to keep out.
 
-Classifier training scripts and local training caches/datasets live exclusively in the private `wiltodelta/raiw-classifier-training` repository (with `images/`, `data/`, `.npz`, `.joblib`, and `.pt` gitignored); this repository keeps only runtime inference (`classify.py`, `source_classify.py`) and Hugging Face Hub publishers (`scripts/publish_photo_classify_hf.py`, `scripts/publish_source_classify_hf.py`).
+Classifier training scripts and local training caches/datasets live exclusively in the private `wiltodelta/raiw-classifier-training` repository (with `images/`, `data/`, `.npz`, `.joblib`, and `.pt` gitignored); this repository keeps only runtime inference (`source_classify.py`), its Hugging Face Hub publisher (`scripts/publish_source_classify_hf.py`), and the public leaderboard/arena synchronizer (`scripts/sync_ai_detector_leaderboard.py` and `docs/ai-image-detector-leaderboard/`).
 
 ## Visible-mark example gallery
 
@@ -77,8 +78,7 @@ Do not classify an entire module as untestable because its main path downloads a
 - tiling geometry and blending in `test_tiling.py`;
 - prompt-embedding cache keying, storage round-trip, and the cross-pipeline reuse that lets a stack load without its text encoder, in `test_qwen_zimage_pipeline.py`;
 - the face stack's dtype in `test_qwen_zimage_pipeline.py`: a subclass that changes the pipeline dtype must not change an inherited stage's. When one profile inherits another's stage, guard the invariants that stage relies on;
-- the photo-classify gate in `test_classify.py`: DEFINITELY is ridge AND MLP, POSSIBLY does not emit a provider, and `identify` does not import `remove_ai_watermarks.classify`;
-- the source-export classifier in `test_source_classify.py`: the Hub revision and artifact hash are immutable, the pickle-free schema and exact GELU are validated, threshold mutation changes the real decision, and `identify` never consumes the result as watermark evidence;
+- the source-export classifier in `test_source_classify.py` and `test_source_features_v4.py`: the Hub revision and artifact hash are immutable, `resolve_weights_path` fetches `config.json` before the `.npz` artifact and verifies SHA-256, the pickle-free `v3`/`v4`/`v5`/`v7`/`v8`/`v9`/`v10` schemas, Regime-FiLM `SiLU` residual trunks, decoupled acceptance/attribution invariance, joint posterior confidence calibration, and exact `GELU` are validated, threshold mutation changes the real decision, and `identify` and `has_invisible_target` never import `remove_ai_watermarks.source_classify`;
 - the `InvisibleOptions` defaults in `test_api.py`, compared field by field with the signature they mirror and without an exception table: a field that needs one belongs elsewhere.
 
 Keep `test_every_field_arrives_at_the_engine_with_the_caller_s_value`, which sets every `InvisibleOptions` field off its default and asserts each value arrives; a defaults comparison does not replace it.
@@ -89,7 +89,7 @@ A verdict branch must be reachable with the dependency stack as shipped. No C2PA
 
 ## The docs are a seam
 
-`tests/test_docs_cover_the_public_surface.py` reads the live Click tree and `InvisibleOptions` and requires every knob to be named in the user-facing pages. Group option spellings by the Click parameter, never by a `--no-` prefix: a pair such as `--strip-metadata/--keep-metadata` is documented by either spelling.
+`tests/test_docs_cover_the_public_surface.py` reads the live Click tree and `InvisibleOptions` and requires every knob to be named in the user-facing pages. Group option spellings by the Click parameter, never by a `--no-` prefix: a pair such as `--strip-metadata/--keep-metadata` is documented by either spelling. The same module requires every link and image in `README.md` to use an absolute `https://` URL (`raw.githubusercontent.com` for repo images, `github.com/.../blob/main/` for repo files) whose target exists on disk, because PyPI renders `README.md` at `pypi.org/project/remove-ai-watermarks/` without rewriting relative paths.
 
 ## One measurement, one gate seam
 
@@ -109,15 +109,15 @@ In `dwt_dct.py`, the bit test `peak % 36 > 18.0` lands exactly on the threshold 
 
 ## A certified operating point is data, not a constant
 
-`test_shipped_defaults_match_a_certified_manifest_row` derives the video SynthID default from `data/evaluations/video-synthid-oracle.csv`; never restate its literals. Anything that produces oracle evidence loads through `load_video_vae_runtime`, which gates the latent scaling factor and carries it on `VideoVaeRuntime` into encode and decode.
+`test_shipped_defaults_match_a_certified_manifest_row`, `test_shipped_dac_operating_point_matches_certified_audio_synthid_manifest`, and `test_shipped_wan21_synthid_profile_matches_certified_oracle_manifest` derive the shipped 2D video SynthID, 44.1 kHz DAC audio SynthID, and CUDA 3D Wan 2.1 video SynthID operating points from `data/evaluations/video-synthid-oracle.csv`, `data/evaluations/audio-synthid-oracle.csv`, and `data/evaluations/video-wan-oracle.csv`; never restate their literals, and record only publication-cleared repository carriers in tracked `data/evaluations/*.csv`. Anything that produces 2D VAE oracle evidence loads through `load_video_vae_runtime`, which gates the latent scaling factor and carries it on `VideoVaeRuntime` into encode and decode.
 
-Prove a video-path refactor by building a clip from a tracked fixture with ffmpeg and requiring an identical output sha256 before and after. Keep the generated media outside the repository, and run both arms in one synced environment: a full-extras `uv sync` alone changes re-encoded H.264 packet bytes.
+Prove a video-path refactor by building a clip from a tracked fixture with ffmpeg and requiring an identical output sha256 before and after. Keep the generated media outside the repository, and run both arms in one synced environment: a full-extras `uv sync` alone changes re-encoded H.264 packet bytes. When changing audio or video watermark removal, quality gates, or final-container muxing, run `uv run python scripts/media_removal_benchmark.py --builtin-suite --strict` with `--work-dir` and `--output` outside the repository.
 
 Frame sampling compares `timestamp + 1e-9 >= next_sample_time`, so a `>=`-to-`>` mutant survives; mutate the phase or the period instead, which `test_pairing_follows_the_engine_sampling_rule_not_just_the_frame_count` catches.
 
 ## Audit regression contracts
 
-Image output paths must describe the artifact published by the current call, including skipped invisible stages and in-place writes. Carry explicit EXIF decode state through image staging; equal dimensions do not prove that a mirror or 180-degree rotation was applied. Metadata collection must propagate late-read failures into an incomplete record, and stream-copy metadata removal must map every input stream before atomically publishing the output.
+Image output paths must describe the artifact published by the current call, including skipped invisible stages and in-place writes. Carry explicit EXIF decode state through image staging; equal dimensions do not prove that a mirror or 180-degree rotation was applied. Metadata collection must propagate late-read failures into an incomplete record, and stream-copy metadata removal must map every input stream before atomically publishing the output. Under `scheme="auto"`, audio inspection drops only explicitly inapplicable minimum-window checks (`inapplicable=True`), never decoder execution failures; `audio.verification_outcome` requires negative output coverage on every source-positive `(scheme, channel, decoder_sample_rate)`; `allow_unverified` stays distinct from `allow_positive` and `allow_quality_override` (which gates 1-second active-window `worst_window_rms_ratio` as well as global SNR/RMS); `remove_video_audio_all_streams` keeps all intermediate muxes and final packet, decoder, quality, and post-read source-hash checks inside one outer `staged_sibling` transaction; and `remove_video_all` / `remove_audio_all` copy clean inputs byte-for-byte while verifying final AI metadata inside an atomic staging path before replacing `output_path`. User-sliced `remove_video_region` passes `allow_unmasked_donors=False` to `encode_clean_video` so frames outside `frame_range` are never copied back as clean jump-away donors; multi-region `iter_clean_video_frames` splits disjoint mask components (`_split_disjoint_masks`) before donor optical flow and inpainting so opposite-corner marks stay local to each corner; and `video_wan.can_run_wan_on_source(..., for_auto=True)` rejects `device="mps"` so `--profile auto` never triggers a cold `Wan 2.1` download on Apple silicon.
 
 Research observations must describe the decoded, hash-bound saved artifact. Keep period selection independent of confirmation patches and require explicit negative evidence. Use the metric's actual denominator in its name; normalized edit distance is not reference-normalized character error rate.
 

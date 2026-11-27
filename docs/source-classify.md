@@ -10,22 +10,39 @@ payload, and it must not be used to claim that SynthID is present or absent
 pixel pipeline, where renderer, geometry, encoding, post-processing, and
 watermark state can be confounded.
 
-Install the lightweight runtime:
+Install the runtime:
 
 ```bash
 uv add "remove-ai-watermarks[source-classify]"
 ```
 
-It evaluates 956-dimensional forensic, spectral, and cross-channel chroma/grid
-features (`124-d` spatial patch residuals + `768-d` phase-free log-power
-spectrum + `64-d` radial-slope, Nyquist-grid, and azimuthal-anisotropy terms)
-through 10 provider specialists and their subfamily sub-specialists with
-positive-part zero-inflation sub-unit pooling, damped cross-provider margin
-suppression ($\gamma = 0.60$), and stacked Stage-2 version classifiers.
+It evaluates a 512-dimensional physics-grounded forensic, sublattice, spectral,
+sensor, and codec/geometry regime descriptor (`112-d` adaptive native-tile SRM
+residuals + `128-d` phase-resolved modulo-8/16 sublattice and `8x8` DCT comb
+features + `144-d` Moisan periodic-plus-smooth spectral and period-comb profiles
++ `96-d` CFA/shot-noise/chromatic-aberration sensor cues + `32-d` codec and
+geometry regime features) together with an embedded selective weight-fp16
+`OwensLab/commfor-model-384` (`ViT-B/16 @ 384`) dual-branch split-tail ONNX
+visual backbone (`66-d` preserved `CommFor` `[cls, valid_patch_mean]` logits +
+4-layer `RINE` + 3-teacher logit distillation + `24-d` Sub-Center ArcFace +
+`24x24` `3x3` spatial patch head via `onnxruntime` CPU, no PyTorch required) inside
+a single pickle-free `.npz` bundle (`multi-provider-source-v10.npz`,
+`allow_pickle=False`). Two-tower `512-d` Regime-FiLM residual MLP trunks and
+packed `HistGradientBoosting` specialists drive regime-aware 10-provider
+acceptance and Stage-2 version attribution, a `209-d` 3-view open-set multimodal
+provider head (`10` providers vs `foreign_ai` and `real_non_ai`) and multimodal
+Stage-2 residual heads recover exact family and version attribution on native
+and transcoded outputs while keeping unseen generators as `unknown`, and a
+`117-d` global fusion head plus a `39-d` spatial-anomaly local-edit head (paired
+with coordinate-routed `1:1` unresampled `384x384` Pass-2 native tiles)
+combine the ViT visual/spatial representations, physics channels, regime
+indicators, and a `26-d` codec-invariant born-digital graphics score.
 
 It routes across all 10 canonical AI provider classes (`openai`, `google`,
 `bytedance`, `flux`, `stable_diffusion`, `meta`, `midjourney`, `ideogram`,
-`firefly`, `xai`) or abstains as `unknown`.
+`firefly`, `xai`) or abstains as `unknown`, while simultaneously returning a
+calibrated binary synthetic verdict (`synthetic_detected`,
+`synthetic_probability`) in a single call without extra flags.
 
 Call the CLI command or Python API explicitly:
 
@@ -38,22 +55,45 @@ remove-ai-watermarks classify-source metadata-stripped.png --json
 import remove_ai_watermarks as raiw
 
 result = raiw.classify_source("metadata-stripped.png")
-print(result.label)              # one of the 10 providers or "unknown"
-print(result.version_subfamily)  # e.g. "google:gemini_3_pro_image", "openai:gpt_image_1_5", or None
-print(result.reason)             # "classified" | "abstained" | "feature_unavailable"
-print(result.margins)            # provider margins before thresholding
-print(result.thresholds)         # calibrated provider thresholds
-print(result.watermark_truth)    # always "unknown"
+print(result.label)                  # one of the 10 providers or "unknown"
+print(result.version_subfamily)      # e.g. "google:gemini_3_pro_image", "openai:gpt_image_1_5", or None
+print(result.synthetic_detected)     # calibrated binary synthetic verdict (bool)
+print(result.synthetic_probability)  # calibrated binary synthetic probability (>= 0.5 iff True)
+print(result.reason)                 # "classified" | "abstained" | "feature_unavailable"
+print(result.margins)                # provider margins before thresholding
+print(result.thresholds)             # calibrated provider thresholds
+print(result.watermark_truth)        # always "unknown"
 ```
 
 `feature_unavailable` is returned for images below the required 256x256
-geometry or for a degenerate feature vector. `abstained` means no active
-provider cleared its calibrated damped margin. Both are honest `unknown`
-results.
+geometry or for a degenerate feature vector. `abstained` means the image did not
+clear the calibrated 10-provider pixel-pipeline threshold.
+
+## Behavior after foreign resize and container transcoding
+
+When an external platform resizes an AI output to a foreign canvas (such as a
+square `1024x1024` JPEG or WebP container) and overwrites native quantization
+tables, aspect ratios, and VAE sublattice phase, exact 10-provider attribution
+abstains as `unknown` rather than guessing a generator family, while the unified
+multimodal synthetic head still evaluates `synthetic_detected` and
+`synthetic_probability` in the same call:
+
+- When a supported provider pipeline is accepted (`result.label != "unknown"`),
+  `result.synthetic_detected` is guaranteed to be `True`
+  (`result.synthetic_probability >= 0.5`).
+- When container laundering or an unsupported generator prevents reliable
+  10-provider family attribution, `result.label` stays `"unknown"`
+  (`result.reason == "abstained"`) while `result.synthetic_detected` remains
+  `True` whenever the multimodal synthetic head clears its calibrated threshold.
+- Camera photographs, UI screenshots, scientific diagrams, vectors, and scanned
+  documents are jointly guarded against false positives across both
+  native and recompressed containers.
 
 The first call downloads the exact pinned revision of
 [`wiltodelta/raiw-source-classify`](https://huggingface.co/wiltodelta/raiw-source-classify)
-(`multi-provider-source-v3.npz`, verified by SHA-256). Set
+(`multi-provider-source-v10.npz`, verified by SHA-256), falling back
+automatically to the matching [GitHub Release](https://github.com/wiltodelta/raiw-source-classify/releases)
+if Hugging Face Hub is unreachable. Set
 `RAIW_SOURCE_CLASSIFY_WEIGHTS` to the `.npz` file itself or its parent directory
 for an offline deployment.
 

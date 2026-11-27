@@ -31,7 +31,7 @@ import click
 from PIL import Image
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SLOTS_PATH = REPOSITORY_ROOT / ".oracle-slots.json"
@@ -71,25 +71,6 @@ class OracleSurface:
         return asdict(self)
 
 
-class BatchRow(TypedDict):
-    """One immutable media identity in a prepared batch."""
-
-    artifact_id: str
-    index: int
-    source_path: str
-    source_sha256: str
-    upload_path: str
-    upload_sha256: str
-    media_type: str
-    metadata_stripped: bool
-    pixels_preserved: bool | None
-    bytes_preserved: bool
-    pixel_sha256: str | None
-    width: int | None
-    height: int | None
-    format: str
-
-
 class Preparation(TypedDict):
     """Integrity facts created while preparing one upload."""
 
@@ -100,6 +81,20 @@ class Preparation(TypedDict):
     width: int | None
     height: int | None
     format: str
+    hygiene_verified: NotRequired[bool]
+    stream_hashes: NotRequired[dict[str, str]]
+
+
+class BatchRow(Preparation):
+    """One immutable media identity in a prepared batch."""
+
+    artifact_id: str
+    index: int
+    source_path: str
+    source_sha256: str
+    upload_path: str
+    upload_sha256: str
+    media_type: str
 
 
 class ResultRow(TypedDict):
@@ -151,6 +146,60 @@ class ResultsDocument(TypedDict):
 
 
 SURFACES: dict[str, OracleSurface] = {
+    "cartesia-api": OracleSurface(
+        key="cartesia-api",
+        provider_key="cartesia",
+        provider="Cartesia",
+        signal_family="sonic_watermark",
+        surface="Cartesia Watermark Detection API",
+        automation="api",
+        url="https://docs.cartesia.ai/api-reference/watermark/detect",
+        media_types=("audio", "video"),
+        project_evidence=(),
+        prompt=None,
+        clean_result_note=(
+            'Record detected for {"detected": true} and not_detected for {"detected": false}; '
+            "the API checks Cartesia Sonic audio watermarks independent of C2PA."
+        ),
+        account_slots=True,
+        network_slots=True,
+    ),
+    "cartesia-web": OracleSurface(
+        key="cartesia-web",
+        provider_key="cartesia",
+        provider="Cartesia",
+        signal_family="sonic_watermark",
+        surface="Cartesia Watermark Detector",
+        automation="playwright",
+        url="https://www.cartesia.ai/watermark-detector",
+        media_types=("audio", "video"),
+        project_evidence=(),
+        prompt=None,
+        clean_result_note=(
+            "Record the settled Cartesia Sonic watermark verdict under --acknowledge-uploads; stop immediately "
+            "as refused when Cloudflare Turnstile gates the form, and prefer cartesia-api."
+        ),
+        account_slots=False,
+        network_slots=True,
+    ),
+    "elevenlabs-api": OracleSurface(
+        key="elevenlabs-api",
+        provider_key="elevenlabs",
+        provider="ElevenLabs",
+        signal_family="elevenlabs_watermark",
+        surface="ElevenLabs Content Provenance API",
+        automation="api",
+        url="https://elevenlabs.io/docs/api-reference/content-provenance/verify-watermark",
+        media_types=("audio",),
+        project_evidence=("audio",),
+        prompt=None,
+        clean_result_note=(
+            'Record detected for {"is_detected": true} and not_detected for {"is_detected": false}; '
+            "the endpoint checks the ElevenLabs waveform watermark independent of C2PA."
+        ),
+        account_slots=True,
+        network_slots=True,
+    ),
     "gemini-web": OracleSurface(
         key="gemini-web",
         provider_key="google",
@@ -189,6 +238,26 @@ SURFACES: dict[str, OracleSurface] = {
         account_slots=False,
         network_slots=True,
     ),
+    "kling-web": OracleSurface(
+        key="kling-web",
+        provider_key="kling",
+        provider="Kling AI",
+        signal_family="kling_blind_watermark",
+        surface="Kling AI Content Detection",
+        automation="playwright",
+        url="https://kling.ai/detection",
+        media_types=("image", "video", "audio"),
+        project_evidence=("image", "video"),
+        prompt=None,
+        clean_result_note=(
+            'Read the "Invisible watermark" detector row separately from "AIGC metadata" and "C2PA manifest". '
+            "On MP4 video, Invisible watermark checks Kling's H.264 SEI tag; on PNG it returns Failed. "
+            "Anonymous submission stops at the Kling AI sign-in modal (indeterminate); continue in the user's "
+            "already-authenticated real Chrome only when explicitly authorized, never signing in automatically."
+        ),
+        account_slots=False,
+        network_slots=True,
+    ),
     "meta-web": OracleSurface(
         key="meta-web",
         provider_key="meta",
@@ -198,7 +267,7 @@ SURFACES: dict[str, OracleSurface] = {
         automation="playwright",
         url="https://www.meta.ai/identification/",
         media_types=("image", "video", "audio"),
-        project_evidence=("image",),
+        project_evidence=("image", "video"),
         prompt=None,
         clean_result_note=(
             'Record the settled result after "Upload another file" appears; do not reuse stale page text.'
@@ -275,9 +344,35 @@ SURFACES: dict[str, OracleSurface] = {
         account_slots=False,
         network_slots=True,
     ),
+    "resemble-api": OracleSurface(
+        key="resemble-api",
+        provider_key="resemble",
+        provider="Resemble AI",
+        signal_family="perth",
+        surface="Resemble Watermark Detection API",
+        automation="api",
+        url="https://docs.resemble.ai/detect/watermark/detect",
+        media_types=("audio", "image", "video"),
+        project_evidence=(),
+        prompt=None,
+        clean_result_note=(
+            'Record detected for overall_status in {"present", "degraded"}, not_detected for '
+            'overall_status == "absent" when coverage_complete is not False, and indeterminate '
+            'for "inconclusive" or incomplete audio coverage; preserve the independent synthid boolean separately.'
+        ),
+        account_slots=True,
+        network_slots=True,
+    ),
 }
 
 PROVIDER_KEYS = frozenset(surface.provider_key for surface in SURFACES.values())
+
+API_KEY_SURFACES: dict[str, tuple[str, str]] = {
+    "cartesia-api": ("Cartesia", "CARTESIA_API_KEY"),
+    "elevenlabs-api": ("ElevenLabs", "ELEVENLABS_API_KEY"),
+    "openai-api": ("OpenAI", "OPENAI_API_KEY"),
+    "resemble-api": ("Resemble", "RESEMBLE_API_KEY"),
+}
 
 
 def _surface_order(surface: OracleSurface) -> tuple[bool, str]:
@@ -447,10 +542,10 @@ def load_slots(path: Path) -> dict[str, ExecutionSlot]:
         # A proxy belongs to Playwright pages. Gemini and API calls stay direct.
         if proxy_url_env is not None and surface_key not in playwright:
             raise ValueError(f"surface {surface_key} does not use proxy_url_env")
-        if surface_key == "openai-api" and api_key_env is None:
-            raise ValueError("surface openai-api requires an api_key_env")
-        if surface_key != "openai-api" and api_key_env is not None:
-            raise ValueError("only openai-api uses api_key_env")
+        if surface_key in API_KEY_SURFACES and api_key_env is None:
+            raise ValueError(f"surface {surface_key} requires an api_key_env")
+        if surface_key not in API_KEY_SURFACES and api_key_env is not None:
+            raise ValueError(f"surface {surface_key} does not use api_key_env")
         if name in slots:
             raise ValueError(f"duplicate slot name: {name}")
         slots[name] = {
@@ -483,6 +578,42 @@ def resolve_slot(surface: str, *, slots_path: Path | None, slot_name: str | None
     return slot
 
 
+def _slot_api_key(
+    slot: ExecutionSlot | None,
+    *,
+    surface_label: str,
+    default_var: str,
+    env_file: Path,
+    environ: Mapping[str, str] = os.environ,
+) -> str:
+    """Resolve one selected API key without logging or mutating the environment."""
+    variable = default_var if slot is None else slot.get("api_key_env")
+    if variable is None:
+        raise ValueError(f"the selected {surface_label} slot has no api_key_env")
+    value = secret_environment(env_file, environ=environ).get(variable)
+    if value is not None:
+        return value
+    raise ValueError(f"{surface_label} API key variable {variable} is missing from the environment and {env_file}")
+
+
+def surface_api_key(
+    surface_key: str,
+    slot: ExecutionSlot | None,
+    *,
+    env_file: Path,
+    environ: Mapping[str, str] = os.environ,
+) -> str:
+    """Resolve one API key for a registered API-key surface without mutating the environment."""
+    surface_label, default_var = API_KEY_SURFACES[surface_key]
+    return _slot_api_key(
+        slot,
+        surface_label=surface_label,
+        default_var=default_var,
+        env_file=env_file,
+        environ=environ,
+    )
+
+
 def openai_api_key(
     slot: ExecutionSlot | None,
     *,
@@ -490,13 +621,7 @@ def openai_api_key(
     environ: Mapping[str, str] = os.environ,
 ) -> str:
     """Resolve one selected OpenAI key without logging or mutating the environment."""
-    variable = "OPENAI_API_KEY" if slot is None else slot.get("api_key_env")
-    if variable is None:
-        raise ValueError("the selected openai-api slot has no api_key_env")
-    value = secret_environment(env_file, environ=environ).get(variable)
-    if value is not None:
-        return value
-    raise ValueError(f"OpenAI API key variable {variable} is missing from the environment and {env_file}")
+    return surface_api_key("openai-api", slot, env_file=env_file, environ=environ)
 
 
 def secret_environment(
@@ -589,10 +714,91 @@ def _prepare_image(source: Path, upload: Path) -> Preparation:
     }
 
 
-def _prepare_binary(source: Path, upload: Path) -> Preparation:
-    """Copy video or audio bytes exactly without making a metadata claim."""
+def _compute_audio_stream_sha256(path: Path, ordinal: int) -> str:
+    from contextlib import closing
+
+    from remove_ai_watermarks._internal import audio_io
+
+    info = audio_io.probe_audio(path, stream=ordinal)
+    digest = hashlib.sha256()
+    with closing(audio_io.read_audio(path, info)) as chunks:
+        for chunk in chunks:
+            digest.update(memoryview(chunk) if chunk.flags.c_contiguous else chunk.tobytes())
+    return digest.hexdigest()
+
+
+def _verify_clean_non_image_upload(upload: Path, *, media_type: str) -> dict[str, str]:
+    """Assert zero residual AI metadata or visible marks and hash decoded streams."""
+    if media_type == "video":
+        from remove_ai_watermarks.video import identify_video
+        from remove_ai_watermarks.video_audio import stream_inventory
+        from remove_ai_watermarks.video_decode import open_video_capture
+
+        report = identify_video(upload, check_visible=True)
+        residuals: list[str] = []
+        if report.has_ai_metadata or report.metadata_markers:
+            residuals.append(f"metadata={sorted(report.metadata_markers)}")
+        if report.invisible_watermark_hints:
+            residuals.append(f"hints={list(report.invisible_watermark_hints)}")
+        if report.visible_mark is not None or report.visible_detected_frames > 0:
+            residuals.append(f"visible_mark={report.visible_mark!r} ({report.visible_detected_frames} frames)")
+        if residuals:
+            detail = "; ".join(residuals)
+            raise RuntimeError(f"refusing oracle batch because video upload retained AI signals: {detail}")
+
+        video_digest = hashlib.sha256()
+        cap = open_video_capture(upload)
+        if not cap.isOpened():
+            raise RuntimeError(f"could not decode video upload for stream hashing: {upload}")
+        frame_count = 0
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                video_digest.update(memoryview(frame) if frame.flags.c_contiguous else frame.tobytes())
+                frame_count += 1
+        finally:
+            cap.release()
+        if frame_count == 0:
+            raise RuntimeError(f"video upload decoded zero frames: {upload}")
+        hashes: dict[str, str] = {"video:0": video_digest.hexdigest()}
+        audio_streams = [s for s in stream_inventory(upload) if s.get("codec_type") == "audio"]
+        for ordinal in range(len(audio_streams)):
+            hashes[f"audio:{ordinal}"] = _compute_audio_stream_sha256(upload, ordinal)
+        return hashes
+
+    if media_type == "audio":
+        from remove_ai_watermarks.audio import identify_audio
+
+        report_a = identify_audio(upload, check_invisible=False)
+        if report_a.metadata_markers:
+            fields = ", ".join(sorted(report_a.metadata_markers))
+            raise RuntimeError(f"refusing oracle batch because audio upload retained AI metadata: {fields}")
+        return {"audio:0": _compute_audio_stream_sha256(upload, 0)}
+
+    raise ValueError(f"unsupported non-image media_type: {media_type}")
+
+
+def assert_no_active_quota_hold(quota_hold_path: Path | None) -> None:
+    """Refuse live submission when a recorded modality quota-hold document is active."""
+    if quota_hold_path is None:
+        return
+    resolved = quota_hold_path.expanduser().resolve()
+    if not resolved.is_file():
+        raise ValueError(f"quota hold file does not exist: {resolved}")
+    raw = json.loads(resolved.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"quota hold file must contain a JSON object: {resolved}")
+    if raw.get("status") == "active":
+        scope = raw.get("scope", "unspecified scope")
+        raise RuntimeError(f"refusing oracle submission while quota hold is active ({scope}): {resolved}")
+
+
+def _prepare_binary(source: Path, upload: Path, *, media_type: str, require_clean_media: bool = False) -> Preparation:
+    """Copy video or audio bytes exactly, optionally enforcing clean-upload hygiene."""
     shutil.copyfile(source, upload)
-    return {
+    prep: Preparation = {
         "metadata_stripped": False,
         "pixels_preserved": None,
         "bytes_preserved": True,
@@ -601,6 +807,10 @@ def _prepare_binary(source: Path, upload: Path) -> Preparation:
         "height": None,
         "format": source.suffix.lower().removeprefix("."),
     }
+    if require_clean_media:
+        prep["stream_hashes"] = _verify_clean_non_image_upload(upload, media_type=media_type)
+        prep["hygiene_verified"] = True
+    return prep
 
 
 def prepare_batch(
@@ -610,6 +820,7 @@ def prepare_batch(
     output_dir: Path,
     repository_root: Path = REPOSITORY_ROOT,
     slot: ExecutionSlot | None = None,
+    require_clean_media: bool = False,
 ) -> Path:
     """Create a hash-bound, unsubmitted oracle batch outside the repository."""
     if surface not in SURFACES:
@@ -641,7 +852,11 @@ def prepare_batch(
             raise ValueError(f"duplicate source bytes: {source}")
         source_hashes.add(source_sha256)
         upload = uploads_dir / f"{index:03d}-{source_sha256[:16]}{source.suffix.lower()}"
-        preparation = _prepare_image(source, upload) if media_type == "image" else _prepare_binary(source, upload)
+        preparation = (
+            _prepare_image(source, upload)
+            if media_type == "image"
+            else _prepare_binary(source, upload, media_type=media_type, require_clean_media=require_clean_media)
+        )
         upload_sha256 = _sha256(upload)
         row: BatchRow = {
             "artifact_id": f"{index:03d}-{upload_sha256[:16]}",
@@ -860,6 +1075,62 @@ def verify_microsoft(
     )
 
 
+def verify_elevenlabs(
+    path: Path,
+    *,
+    acknowledge_upload: bool,
+    api_key: str,
+    strip_metadata: bool = True,
+) -> object:
+    """Call the direct ElevenLabs Content Provenance adapter."""
+    from provider_oracle_audio_apis import verify_elevenlabs_provenance
+
+    return verify_elevenlabs_provenance(
+        path,
+        acknowledge_upload=acknowledge_upload,
+        api_key=api_key,
+        strip_metadata=strip_metadata,
+    )
+
+
+def verify_cartesia(
+    path: Path,
+    *,
+    acknowledge_upload: bool,
+    api_key: str,
+    strip_metadata: bool = True,
+) -> object:
+    """Call the direct Cartesia Watermark Detection adapter."""
+    from provider_oracle_audio_apis import verify_cartesia_watermark
+
+    return verify_cartesia_watermark(
+        path,
+        acknowledge_upload=acknowledge_upload,
+        api_key=api_key,
+        strip_metadata=strip_metadata,
+    )
+
+
+def verify_resemble(
+    path: Path,
+    *,
+    content_uri: str,
+    custom_message: str | None = None,
+    acknowledge_upload: bool,
+    api_key: str,
+) -> object:
+    """Call the direct Resemble Watermark Detection adapter."""
+    from provider_oracle_audio_apis import verify_resemble_watermark
+
+    return verify_resemble_watermark(
+        path,
+        content_uri=content_uri,
+        custom_message=custom_message,
+        acknowledge_upload=acknowledge_upload,
+        api_key=api_key,
+    )
+
+
 @click.group()
 def cli() -> None:
     """Work with every provider watermark oracle used by the project."""
@@ -929,13 +1200,22 @@ def guide(surface: str, slots_path: Path | None, slot_name: str | None) -> None:
         if proxy_url_env is not None:
             click.echo(f"Proxy environment variable: {proxy_url_env}")
         if api_key_env is not None:
-            click.echo(f"OpenAI API key variable: {api_key_env}")
+            click.echo(f"API key environment variable: {api_key_env}")
     if oracle.automation == "playwright":
         click.echo("Prepare a batch, then run it with run-web and an explicit upload acknowledgement.")
     elif oracle.automation == "real_browser":
         click.echo("Prepare a batch, then invoke the provider-oracles skill to drive the authenticated Chrome session.")
     elif surface == "microsoft-api":
         click.echo("Run check-microsoft with an HTTPS media URI whose bytes exactly match the local source.")
+    elif surface == "elevenlabs-api":
+        click.echo("Run check-elevenlabs with --acknowledge-upload and an ELEVENLABS_API_KEY dotenv/slot.")
+    elif surface == "cartesia-api":
+        click.echo("Run check-cartesia with --acknowledge-upload and a CARTESIA_API_KEY dotenv/slot.")
+    elif surface == "resemble-api":
+        click.echo(
+            "Run check-resemble with an HTTPS media URI matching SOURCE, --acknowledge-upload, "
+            "and a RESEMBLE_API_KEY dotenv/slot."
+        )
     else:
         click.echo("Prepare files first, submit one file at a time, and preserve the settled response verbatim.")
 
@@ -967,16 +1247,28 @@ def slots(config: Path, as_json: bool) -> None:
 @click.option("--output", required=True, type=click.Path(file_okay=False, path_type=Path))
 @click.option("--slots", "slots_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--slot", "slot_name")
+@click.option(
+    "--require-clean-media",
+    is_flag=True,
+    help="Refuse audio/video uploads carrying AI metadata or visible marks and record stream hashes.",
+)
 def prepare(
     surface: str,
     sources: tuple[Path, ...],
     output: Path,
     slots_path: Path | None,
     slot_name: str | None,
+    require_clean_media: bool,
 ) -> None:
     """Prepare an immutable provider-oracle batch outside the repository."""
     slot = resolve_slot(surface, slots_path=slots_path, slot_name=slot_name)
-    manifest = prepare_batch(surface, list(sources), output_dir=output, slot=slot)
+    manifest = prepare_batch(
+        surface,
+        list(sources),
+        output_dir=output,
+        slot=slot,
+        require_clean_media=require_clean_media,
+    )
     click.echo(str(manifest))
 
 
@@ -1031,14 +1323,22 @@ def verify(manifest: Path, require_complete: bool) -> None:
     show_default=True,
     help="Read the selected proxy URL variable from this dotenv file.",
 )
+@click.option(
+    "--quota-hold",
+    "quota_hold_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Refuse submission when this modality quota-hold JSON file is active.",
+)
 def run_web(
     manifest: Path,
     acknowledge_uploads: bool,
     headed: bool,
     timeout_seconds: float,
     env_file: Path,
+    quota_hold_path: Path | None,
 ) -> None:
     """Submit a prepared anonymous Web batch through isolated Playwright."""
+    assert_no_active_quota_hold(quota_hold_path)
     from provider_oracle_web import run_web_batch
 
     report = run_web_batch(
@@ -1080,16 +1380,7 @@ def check_openai(
     slot = resolve_slot("openai-api", slots_path=slots_path, slot_name=slot_name)
     api_key = openai_api_key(slot, env_file=env_file)
     result = verify_openai(source, acknowledge_upload=True, api_key=api_key)
-    to_dict = getattr(result, "to_dict", None)
-    if not callable(to_dict):
-        raise RuntimeError("OpenAI oracle returned an unexpected result object")
-    raw_payload: object = to_dict()
-    if not isinstance(raw_payload, dict):
-        raise RuntimeError("OpenAI oracle returned an unexpected result payload")
-    payload = cast("dict[str, object]", raw_payload).copy()
-    payload["surface"] = "openai-api"
-    payload["execution_slot"] = slot
-    click.echo(json.dumps(payload, indent=2, sort_keys=True))
+    _echo_api_result(result, surface="openai-api", provider_label="OpenAI", slot=slot)
 
 
 @cli.command("check-microsoft")
@@ -1134,16 +1425,165 @@ def check_microsoft(
         storage_resource_group=storage_resource_group,
         acknowledge_upload=True,
     )
+    _echo_api_result(result, surface="microsoft-api", provider_label="Microsoft", slot=slot)
+
+
+def _echo_api_result(result: object, *, surface: str, provider_label: str, slot: ExecutionSlot | None) -> None:
     to_dict = getattr(result, "to_dict", None)
     if not callable(to_dict):
-        raise RuntimeError("Microsoft oracle returned an unexpected result object")
+        raise RuntimeError(f"{provider_label} oracle returned an unexpected result object")
     raw_payload: object = to_dict()
     if not isinstance(raw_payload, dict):
-        raise RuntimeError("Microsoft oracle returned an unexpected result payload")
+        raise RuntimeError(f"{provider_label} oracle returned an unexpected result payload")
     payload = cast("dict[str, object]", raw_payload).copy()
-    payload["surface"] = "microsoft-api"
+    payload["surface"] = surface
     payload["execution_slot"] = slot
     click.echo(json.dumps(payload, indent=2, sort_keys=True))
+
+
+def _api_check_options(
+    provider_label: str, *, allow_keep_metadata: bool = False
+) -> Callable[[Callable[..., None]], Callable[..., None]]:
+    def _decorate(func: Callable[..., None]) -> Callable[..., None]:
+        options: list[Callable[[Callable[..., None]], Callable[..., None]]] = [
+            click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path)),
+            click.option(
+                "--acknowledge-upload",
+                is_flag=True,
+                help=f"Acknowledge exactly one {provider_label} oracle request.",
+            ),
+        ]
+        if allow_keep_metadata:
+            options.append(
+                click.option(
+                    "--keep-metadata",
+                    is_flag=True,
+                    help="Send the container bytes unchanged instead of stripping AI metadata before upload.",
+                )
+            )
+        options.extend(
+            [
+                click.option("--slots", "slots_path", type=click.Path(exists=True, dir_okay=False, path_type=Path)),
+                click.option("--slot", "slot_name"),
+                click.option(
+                    "--env-file",
+                    type=click.Path(dir_okay=False, path_type=Path),
+                    default=Path(".env"),
+                    show_default=True,
+                    help=f"Read the selected {provider_label} API key variable from this dotenv file.",
+                ),
+            ]
+        )
+        for opt in reversed(options):
+            func = opt(func)
+        return func
+
+    return _decorate
+
+
+def _run_audio_api_check(
+    source: Path,
+    *,
+    surface: str,
+    provider_label: str,
+    acknowledge_upload: bool,
+    keep_metadata: bool,
+    slots_path: Path | None,
+    slot_name: str | None,
+    env_file: Path,
+    verifier: Callable[..., object],
+) -> None:
+    if not acknowledge_upload:
+        raise click.UsageError(f"pass --acknowledge-upload to authorize exactly one {provider_label} request")
+    slot = resolve_slot(surface, slots_path=slots_path, slot_name=slot_name)
+    api_key = surface_api_key(surface, slot, env_file=env_file)
+    result = verifier(
+        source,
+        acknowledge_upload=True,
+        api_key=api_key,
+        strip_metadata=not keep_metadata,
+    )
+    _echo_api_result(result, surface=surface, provider_label=provider_label, slot=slot)
+
+
+@cli.command("check-elevenlabs")
+@_api_check_options("ElevenLabs", allow_keep_metadata=True)
+def check_elevenlabs(
+    source: Path,
+    acknowledge_upload: bool,
+    keep_metadata: bool,
+    slots_path: Path | None,
+    slot_name: str | None,
+    env_file: Path,
+) -> None:
+    """Run one official ElevenLabs Content Provenance watermark check."""
+    _run_audio_api_check(
+        source,
+        surface="elevenlabs-api",
+        provider_label="ElevenLabs",
+        acknowledge_upload=acknowledge_upload,
+        keep_metadata=keep_metadata,
+        slots_path=slots_path,
+        slot_name=slot_name,
+        env_file=env_file,
+        verifier=verify_elevenlabs,
+    )
+
+
+@cli.command("check-cartesia")
+@_api_check_options("Cartesia", allow_keep_metadata=True)
+def check_cartesia(
+    source: Path,
+    acknowledge_upload: bool,
+    keep_metadata: bool,
+    slots_path: Path | None,
+    slot_name: str | None,
+    env_file: Path,
+) -> None:
+    """Run one official Cartesia Sonic watermark check."""
+    _run_audio_api_check(
+        source,
+        surface="cartesia-api",
+        provider_label="Cartesia",
+        acknowledge_upload=acknowledge_upload,
+        keep_metadata=keep_metadata,
+        slots_path=slots_path,
+        slot_name=slot_name,
+        env_file=env_file,
+        verifier=verify_cartesia,
+    )
+
+
+@cli.command("check-resemble")
+@_api_check_options("Resemble")
+@click.option("--content-uri", required=True, help="HTTPS media URI whose bytes exactly match SOURCE.")
+@click.option(
+    "--custom-message",
+    default=None,
+    help="Optional custom message (1..64 characters) for Resemble image/video watermark checks.",
+)
+def check_resemble(
+    source: Path,
+    acknowledge_upload: bool,
+    slots_path: Path | None,
+    slot_name: str | None,
+    env_file: Path,
+    content_uri: str,
+    custom_message: str | None,
+) -> None:
+    """Run one official Resemble Perth watermark and auxiliary SynthID check."""
+    if not acknowledge_upload:
+        raise click.UsageError("pass --acknowledge-upload to authorize exactly one Resemble request")
+    slot = resolve_slot("resemble-api", slots_path=slots_path, slot_name=slot_name)
+    api_key = surface_api_key("resemble-api", slot, env_file=env_file)
+    result = verify_resemble(
+        source,
+        content_uri=content_uri,
+        custom_message=custom_message,
+        acknowledge_upload=True,
+        api_key=api_key,
+    )
+    _echo_api_result(result, surface="resemble-api", provider_label="Resemble", slot=slot)
 
 
 if __name__ == "__main__":

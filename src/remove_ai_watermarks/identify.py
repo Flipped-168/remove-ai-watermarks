@@ -29,11 +29,14 @@ from typing import TYPE_CHECKING, Any, cast
 from remove_ai_watermarks._internal.c2pa import (
     c2pa_credential_level,
     c2pa_info_from_manifest_store,
+    c2pa_info_from_raw_app11_profile,
     c2pa_info_has_invismark,
     c2pa_info_has_removal_hint,
+    c2pa_vendor_platform,
     cbor_text_after,
     claim_generator_platform,
     extract_c2pa_info,
+    raw_app11_jumbf_bytes,
     soft_binding_labels,
     soft_binding_registry_entries_in,
     synthid_evidence_vendors_in,
@@ -78,10 +81,13 @@ from remove_ai_watermarks.watermark_registry import GEMINI_SPARKLE_TRUST_CONF
 from remove_ai_watermarks.watermark_registry import known_marks as _known_marks
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
     from pathlib import Path
 
     from numpy.typing import NDArray
 
+    from remove_ai_watermarks._internal.constants import C2paSoftBindingAlgorithm
+    from remove_ai_watermarks.trustmark_detector import TrustMarkVariant
     from remove_ai_watermarks.watermark_registry import MarkDetection
 
 logger = logging.getLogger(__name__)
@@ -272,6 +278,13 @@ def _external_metadata(value: Any) -> tuple[list[tuple[str, Any]], bytes]:
                         continue
                     except (ValueError, TypeError):
                         pass
+                if (
+                    isinstance(nested, str)
+                    and key_text.lower().removeprefix("info:").strip() == "raw profile type app11"
+                    and (jumbf := raw_app11_jumbf_bytes(nested))
+                ):
+                    parts.append(jumbf)
+                    continue
                 visit(nested)
         elif isinstance(item, (list, tuple)):
             sequence = cast("list[Any] | tuple[Any, ...]", item)
@@ -405,6 +418,21 @@ def evidence_from_metadata_record(
     ai_metadata: dict[str, str] = {}
     pil_info = record.get("pil")
     pil_pairs = cast("dict[str, Any]", pil_info).items() if isinstance(pil_info, dict) else ()
+    if not c2pa_info:
+        for key, value in (*pil_pairs, *pairs):
+            if key == "text" and isinstance(value, str) and "\x00" in value:
+                key, value = value.split("\x00", 1)
+            if (
+                key.lower().removeprefix("info:").strip() == "raw profile type app11"
+                and isinstance(value, (bytes, str))
+                and (
+                    parsed_raw := c2pa_info_from_raw_app11_profile(
+                        value.decode("utf-8", "replace") if isinstance(value, bytes) else value
+                    )
+                )
+            ):
+                c2pa_info = parsed_raw
+                break
     for key, value in pil_pairs:
         normalized_key = key.lower().removeprefix("info:")
         if normalized_key not in AI_METADATA_KEYS or isinstance(value, (dict, list, tuple)):
@@ -424,6 +452,7 @@ def evidence_from_metadata_record(
     for key in (
         "c2pa_manifest",
         "claim_generator",
+        "ai_tool",
         "c2pa_spec",
         "issuer",
         "source_type",
@@ -537,6 +566,9 @@ class ProvenanceReport:
     # signed bytes changed. Fallback parsing reports each dimension as unknown;
     # None means no C2PA result exists.
     c2pa_validation: dict[str, Any] | None = None
+    # Internal single-source-of-truth veto carrier for visible-removal callers
+    # (excluded from to_dict(), repr, and equality).
+    trusted_non_google_vendor: str | None = field(default=None, repr=False, compare=False)
 
     def to_dict(
         self,
@@ -796,6 +828,9 @@ def _signer_platform(head: bytes, issuers: list[str]) -> str | None:
     return raw or normalized
 
 
+_NO_AI_GENERATOR_SUFFIX = "(no known AI generator named)"
+
+
 def _attribute_platform(issuers: list[str], *, is_ai: bool = True) -> str | None:
     """Map a set of C2PA issuer names to a human-readable generating platform.
 
@@ -815,7 +850,7 @@ def _attribute_platform(issuers: list[str], *, is_ai: bool = True) -> str | None
             if needle in joined:
                 return platform
     if issuers:  # e.g. Truepic alone -- a signing authority, not a generator
-        return f"C2PA signer: {', '.join(issuers)} (no known AI generator named)"
+        return f"C2PA signer: {', '.join(issuers)} {_NO_AI_GENERATOR_SUFFIX}"
     return None
 
 
@@ -828,6 +863,7 @@ def _attribute_platform(issuers: list[str], *, is_ai: bool = True) -> str | None
 # so order specific tokens before brand umbrellas where they overlap.
 _AI_VENDOR_TOKENS: tuple[tuple[str, str], ...] = (
     ("gpt-image", "OpenAI"),
+    ("gpt image", "OpenAI"),
     ("dall", "OpenAI"),
     ("sora", "OpenAI"),
     ("openai", "OpenAI"),
@@ -855,6 +891,9 @@ _AI_VENDOR_TOKENS: tuple[tuple[str, str], ...] = (
     ("doubao", "ByteDance"),
     ("jimeng", "ByteDance"),
     ("dreamina", "ByteDance"),
+    ("dola", "ByteDance"),
+    ("seedance", "ByteDance"),
+    ("spring (sg)", "ByteDance"),
     ("volcengine", "ByteDance"),
     ("volcano engine", "ByteDance"),
     ("qwen", "Alibaba"),
@@ -862,11 +901,19 @@ _AI_VENDOR_TOKENS: tuple[tuple[str, str], ...] = (
     ("kling", "Kuaishou"),
     ("kuaishou", "Kuaishou"),
     ("yuanbao", "Tencent"),
+    ("workbuddy", "Tencent"),
     ("tencent", "Tencent"),
     ("runninghub", "RunningHub"),
     ("baidu", "Baidu"),
     ("ernie", "Baidu"),
     ("liblib", "LiblibAI"),
+    ("meitu", "Meitu"),
+    ("vivo", "vivo"),
+    ("xiaomi", "Xiaomi"),
+    ("agnes", "Agnes AI"),
+    ("sync labs", "Sync Labs"),
+    ("pippit", "ByteDance"),
+    ("pixelbin", "PixelBin.io"),
     ("canva", "Canva"),
     ("elevenlabs", "ElevenLabs"),
     ("eleven labs", "ElevenLabs"),
@@ -878,6 +925,15 @@ _AI_VENDOR_TOKENS: tuple[tuple[str, str], ...] = (
     ("apple image playground", "Apple"),
     ("luma ai", "Luma AI"),
     ("lumalabs", "Luma AI"),
+    ("topaz", "Topaz Labs"),
+    ("photodirector", "CyberLink"),
+    ("cyberlink", "CyberLink"),
+    ("pruna", "Pruna AI"),
+    ("autoenhance", "Autoenhance.ai"),
+    ("pixelcut", "Pixelcut"),
+    ("huawei", "Huawei"),
+    ("oneplus", "OnePlus"),
+    ("honor", "Honor"),
 )
 
 
@@ -893,6 +949,11 @@ _APPLE_CREDIT_PLATFORMS = (
     (b"Apple Photos Generative Edit", "Apple Photos (Generative Edit)"),
     (b"Apple Image Playground", "Apple Image Playground"),
 )
+
+
+def _apple_credit_platform(source: bytes | str) -> str | None:
+    haystack = source if isinstance(source, bytes) else source.encode("utf-8", "ignore")
+    return next((name for credit, name in _APPLE_CREDIT_PLATFORMS if credit in haystack), None)
 
 
 def _vendor_of(text: str | None) -> str | None:
@@ -919,7 +980,11 @@ def _vendor_of(text: str | None) -> str | None:
 # the camera device label is read from this manifest, so an AI marker is a clash
 # only when its source differs from this (i.e. it is genuinely independent).
 _C2PA_MANIFEST_SOURCE = "c2pa_manifest"
-_CLASH_SOURCE: dict[str, str] = {"c2pa": _C2PA_MANIFEST_SOURCE, "synthid": _C2PA_MANIFEST_SOURCE}
+_CLASH_SOURCE: dict[str, str] = {
+    "c2pa": _C2PA_MANIFEST_SOURCE,
+    "synthid": _C2PA_MANIFEST_SOURCE,
+    "invismark": _C2PA_MANIFEST_SOURCE,
+}
 
 
 def _integrity_clashes(
@@ -1065,7 +1130,30 @@ def _invisible_watermark(image_path: Path, decode: _SharedDecode) -> str | None:
     return detect_invisible_watermark(image_path, image=decode.get())
 
 
-def _trustmark(image_path: Path) -> str | None:
+_TRUSTMARK_ALGORITHM_VARIANTS: tuple[tuple[str, TrustMarkVariant], ...] = (
+    ("com.adobe.trustmark.Q", "Q"),
+    ("com.adobe.trustmark.C", "C"),
+)
+
+
+def _trustmark_variants_for_entries(
+    entries: Iterable[C2paSoftBindingAlgorithm],
+) -> tuple[TrustMarkVariant, ...]:
+    """Return the TrustMark decoder variants to check for a file.
+
+    Variant P (``com.adobe.trustmark.P``) always runs first because it is Adobe's
+    shipping default and the only variant safe for blind scanning. Variants Q and C
+    are checked only when the file's C2PA soft-binding assertion names them.
+    """
+    algorithms = {entry.algorithm for entry in entries}
+    return ("P", *(variant for algorithm, variant in _TRUSTMARK_ALGORITHM_VARIANTS if algorithm in algorithms))
+
+
+def _trustmark(
+    image_path: Path,
+    *,
+    variants: Sequence[TrustMarkVariant] = ("P",),
+) -> str | None:
     """Adobe TrustMark scheme name or None.
 
     Optional: needs the ``trustmark`` decoder (extra ``trustmark``). Returns None
@@ -1073,7 +1161,11 @@ def _trustmark(image_path: Path) -> str | None:
     """
     from remove_ai_watermarks.trustmark_detector import detect_trustmark
 
-    return detect_trustmark(image_path)
+    for variant in variants:
+        scheme = detect_trustmark(image_path) if variant == "P" else detect_trustmark(image_path, variant=variant)
+        if scheme is not None:
+            return scheme
+    return None
 
 
 class _SharedDecode:
@@ -1178,13 +1270,13 @@ def _collect_visible_signals(
     elif sparkle_conf is not None and sparkle_conf >= _SPARKLE_THRESHOLD:
         signals.append(Signal("visible_sparkle", f"NCC confidence {sparkle_conf:.2f}", "medium"))
         watermarks.append(f"Google Gemini visible watermark (sparkle; confidence {sparkle_conf:.2f})")
-        if platform is None:
+        if platform is None or platform.endswith(_NO_AI_GENERATOR_SUFFIX):
             platform = "Google Gemini family (visible sparkle detected)"
 
     for detection in _visible_text_marks(image_path, image=image):
         signals.append(Signal(f"visible_{detection.key}", f"NCC confidence {detection.confidence:.2f}", "medium"))
         watermarks.append(f"Visible {detection.label} (confidence {detection.confidence:.2f})")
-        if platform is None:
+        if platform is None or platform.endswith(_NO_AI_GENERATOR_SUFFIX):
             platform = _VISIBLE_MARK_PLATFORM[detection.key]
     return platform
 
@@ -1275,6 +1367,11 @@ def _identify_from_evidence(
         or (info.get("ai_tool") if reader_decoded else ", ".join(_ai_tools_in(region)))
         or None
     )
+    ai_tool = str(info.get("ai_tool") or "")
+    generator_platform = claim_generator_platform(generator)
+    ai_tool_platform = claim_generator_platform(ai_tool) if ai_tool else None
+    generator_vendor_platform = c2pa_vendor_platform(generator) if generator else None
+    issuer_platform = _attribute_platform(issuers, is_ai=c2pa_is_ai)
     # Platform: a distinctive device/camera token in the manifest wins (it is the
     # signer/producer), then an exact product generator, then an editing-app or
     # AI-device signer (Samsung Galaxy, ASUS Gallery), with the issuer byte-scan
@@ -1286,19 +1383,20 @@ def _identify_from_evidence(
             camera_label
             # Exact product generators are useful provenance even when the
             # signed operation is a non-AI edit (for example, CapCut).
-            or claim_generator_platform(generator)
+            or generator_platform
             # An AI product generator recorded under a generic re-signer beats the
             # signer's own label: Dreamina exports carry a "Dreamina/7.5.0"
             # ingredient under an active "ByteDance Media Transcode Service"
             # claim (measured 2026-09-24).
-            or (claim_generator_platform(str(info.get("ai_tool"))) if c2pa_is_ai and info.get("ai_tool") else None)
+            or (ai_tool_platform if c2pa_is_ai else None)
             or signer_label
             or (
                 _GOOGLE_PHOTOS_EDIT
                 if c2pa_is_ai and source_kind == "enhanced" and "Google Photos" in issuer_blob
                 else None
             )
-            or _attribute_platform(issuers, is_ai=c2pa_is_ai)
+            or (generator_vendor_platform if c2pa_is_ai else None)
+            or issuer_platform
         )
         if has_c2pa and c2pa_usable
         else None
@@ -1324,14 +1422,18 @@ def _identify_from_evidence(
             else:
                 caveats.append(_C2PA_UNVALIDATED_CAVEAT)
         # Record the AI-origin vendor for clash detection only when the source is
-        # actually AI -- classify the issuer attribution / generator, NOT the
+        # actually AI -- classify the active claim generator / AI tool before the
+        # merged issuer list (where an upstream ingredient issuer such as OpenAI
+        # can precede the active Google Gemini signer in registry order), NOT the
         # resolved `platform` (which may be a camera device token whose label,
         # e.g. "Google Pixel", would mis-normalize to an AI vendor).
         if c2pa_is_ai and (
             v := (
-                _vendor_of(_attribute_platform(issuers, is_ai=True))
+                _vendor_of(generator_platform or generator_vendor_platform)
+                or _vendor_of(ai_tool_platform)
+                or _vendor_of(issuer_platform)
                 or _vendor_of(generator)
-                or _vendor_of(str(info.get("ai_tool", "")))
+                or _vendor_of(ai_tool)
             )
         ):
             ai_vendor_claims["c2pa"] = v
@@ -1407,7 +1509,14 @@ def _identify_from_evidence(
 
     # ── C2PA soft-binding: a registered watermark or content fingerprint ─
     # Present in the manifest even when the binding cannot be resolved locally.
-    soft_binding = meta.get("soft_binding") or (", ".join(soft_binding_vendors) if soft_binding_vendors else None)
+    has_invismark = (
+        "Microsoft InvisMark" in soft_binding_vendors or c2pa_info_has_invismark(info) or c2pa_info_has_invismark(meta)
+    )
+    soft_binding = (
+        meta.get("soft_binding")
+        or info.get("soft_binding")
+        or (", ".join(soft_binding_vendors) if soft_binding_vendors else None)
+    )
     if soft_binding:
         soft_binding_value = meta.get("soft_binding_value") or info.get("soft_binding_value")
         soft_binding_details = "; ".join(
@@ -1425,7 +1534,7 @@ def _identify_from_evidence(
                 "high" if c2pa_level == "verified" else "medium",
             )
         )
-        if c2pa_info_has_invismark(info):
+        if has_invismark:
             # Keep the generic soft-binding row for schema-1 compatibility, and add
             # the pixel-removal target as its own stable signal for clients that need
             # to select diffusion without parsing human-readable detail.
@@ -1436,6 +1545,10 @@ def _identify_from_evidence(
                     "high" if c2pa_level == "verified" else "medium",
                 )
             )
+            if has_c2pa and c2pa_usable:
+                ai_vendor_claims["invismark"] = "Microsoft"
+                if platform is None or platform.endswith(_NO_AI_GENERATOR_SUFFIX):
+                    platform = "Microsoft (Copilot / Designer)"
         if soft_binding_watermarks:
             watermark_details = (
                 soft_binding_details if not soft_binding_fingerprints else ", ".join(soft_binding_watermarks)
@@ -1454,7 +1567,7 @@ def _identify_from_evidence(
         # shared IPTC value. Without such product-specific evidence the standard
         # names no platform and must not imply a vendor watermark.
         if platform is None:
-            platform = next((name for credit, name in _APPLE_CREDIT_PLATFORMS if credit in head), None)
+            platform = _apple_credit_platform(head)
 
     # ── IPTC 2025.1 AI-disclosure fields (Iptc4xmpExt:AISystemUsed etc.) ─
     iptc_ai = any(m in head for m in IPTC_AI_FIELD_MARKERS)
@@ -1511,8 +1624,11 @@ def _identify_from_evidence(
     if generator_tag := evidence.exif_generator:
         signals.append(Signal("exif_generator", f"Embedded generator tag: {generator_tag}", "high"))
         watermarks.append(f"Embedded generator tag: {generator_tag}")
+        apple_specific = _apple_credit_platform(generator_tag)
         if platform is None:
-            platform = f"{generator_tag} (embedded generator tag)"
+            platform = apple_specific or f"{generator_tag} (embedded generator tag)"
+        elif platform == "Apple Intelligence" and apple_specific is not None:
+            platform = apple_specific
         if v := _vendor_of(generator_tag):
             ai_vendor_claims["exif_generator"] = v
 
@@ -1569,7 +1685,12 @@ def _identify_from_evidence(
     # The watermark behind Adobe Durable Content Credentials. Decoded locally,
     # but it binds provenance for human-authored content too, so it enriches the
     # watermark inventory without by itself asserting AI origin.
-    if check_invisible and pixel_path is not None and (tm_scheme := _trustmark(pixel_path)) is not None:
+    if (
+        check_invisible
+        and pixel_path is not None
+        and (tm_scheme := _trustmark(pixel_path, variants=_trustmark_variants_for_entries(soft_binding_entries)))
+        is not None
+    ):
         signals.append(Signal("trustmark", tm_scheme, "high"))
         watermarks.append(f"Adobe TrustMark invisible watermark ({tm_scheme})")
         if platform is None:
@@ -1580,7 +1701,7 @@ def _identify_from_evidence(
     exif_gen = any(s.name == "exif_generator" for s in signals)
     xai_sig = any(s.name == "xai_signature" for s in signals)
     ai_from_metadata = bool(
-        (has_c2pa and c2pa_usable and (c2pa_is_ai or synthid))
+        (has_c2pa and c2pa_usable and (c2pa_is_ai or synthid or has_invismark))
         or standalone_iptc
         or iptc_ai
         or aigc
@@ -1590,7 +1711,7 @@ def _identify_from_evidence(
         or xai_sig
     )
     high_ai_from_metadata = bool(
-        (has_c2pa and c2pa_level == "verified" and (c2pa_is_ai or synthid))
+        (has_c2pa and c2pa_level == "verified" and (c2pa_is_ai or synthid or has_invismark))
         or standalone_iptc
         or iptc_ai
         or aigc
@@ -1600,14 +1721,17 @@ def _identify_from_evidence(
         or xai_sig
     )
 
+    # A trusted provenance claim by another vendor vetoes the sparkle: sparkle
+    # scores on real Gemini images reach down to 0.55 while wood grain, UI and
+    # whiteboard photos reach 0.67, so no threshold separates them. Two
+    # Higgsfield downloads (a valid OpenAI C2PA, a Kuaishou TC260 label) scored
+    # 0.53 on wood texture (2026-09-24). Computed unconditionally so visible-removal
+    # callers (which run with check_visible=False) apply the exact same veto.
+    trusted_claims = {
+        k: v for k, v in ai_vendor_claims.items() if k not in ("c2pa", "invismark") or c2pa_level == "verified"
+    }
+    non_google = None if "Google" in trusted_claims.values() else next(iter(trusted_claims.values()), None)
     if check_visible and pixel_path is not None:
-        # A trusted provenance claim by another vendor vetoes the sparkle: sparkle
-        # scores on real Gemini images reach down to 0.55 while wood grain, UI and
-        # whiteboard photos reach 0.67, so no threshold separates them. Two
-        # Higgsfield downloads (a valid OpenAI C2PA, a Kuaishou TC260 label) scored
-        # 0.53 on wood texture (2026-09-24).
-        trusted_claims = {k: v for k, v in ai_vendor_claims.items() if k != "c2pa" or c2pa_level == "verified"}
-        non_google = next((v for v in trusted_claims.values() if v != "Google"), None)
         platform = _collect_visible_signals(
             pixel_path, signals, watermarks, platform, decode, caveats, non_google_vendor=non_google
         )
@@ -1657,6 +1781,7 @@ def _identify_from_evidence(
         caveats=caveats,
         integrity_clashes=clashes,
         c2pa_validation=c2pa_validation,
+        trusted_non_google_vendor=non_google,
     )
 
 
@@ -1727,6 +1852,16 @@ def identify(
     )
 
 
+def report_has_removal_hint(report: ProvenanceReport, c2pa_info: dict[str, Any]) -> bool:
+    """Return whether a report or its raw C2PA info retains a pixel-removal target."""
+    return (
+        report.ai_from_metadata
+        or c2pa_info_has_removal_hint(c2pa_info)
+        or any(s.name == "invismark" for s in report.signals)
+        or any(w.startswith("SynthID watermark") for w in report.watermarks)
+    )
+
+
 def has_invisible_target(image_path: Path) -> bool:
     """True when a locally-detectable invisible/metadata AI signal is present.
 
@@ -1764,4 +1899,4 @@ def has_invisible_target(image_path: Path) -> bool:
     # An asset edit can invalidate the C2PA binding while leaving the declared pixel
     # watermark intact. Keep the removal gate fail-safe without promoting that broken
     # claim back into the provenance verdict.
-    return report.ai_from_metadata or c2pa_info_has_removal_hint(evidence.c2pa_info)
+    return report_has_removal_hint(report, evidence.c2pa_info)

@@ -205,6 +205,7 @@ class TextMarkScan:
     coverage: float = 0.0
     score: float | None = None
     match_box: tuple[int, int, int, int] | None = None
+    match_patch: NDArray[Any] | None = None
 
 
 # Alpha / silhouette templates, cached per asset name. This shared cache lets every
@@ -300,6 +301,20 @@ def _template_match_best(
 def template_match_score(box_mask: NDArray[Any], scale_base: int, config: TextMarkConfig) -> float:
     """Zero-mean normalized correlation of the expected glyph against ``box_mask``."""
     return _template_match_best(box_mask, scale_base, config)[0]
+
+
+def glyph_detail_ncc(patch: NDArray[Any], template: NDArray[Any]) -> float:
+    """Zero-mean correlation after subtracting 1D row and column averages.
+
+    Removes pure horizontal bars, vertical borders, and separable corner ramps so a
+    multi-line silhouette cannot clear its gate on coarse 1D envelope alone.
+    """
+    p = patch.astype(np.float32)
+    t = template.astype(np.float32)
+    p = p - p.mean(axis=0, keepdims=True) - p.mean(axis=1, keepdims=True) + p.mean()
+    t = t - t.mean(axis=0, keepdims=True) - t.mean(axis=1, keepdims=True) + t.mean()
+    denom = float(np.linalg.norm(p) * np.linalg.norm(t))
+    return float((p * t).sum()) / denom if denom > 1e-6 else 0.0
 
 
 class TextMarkEngine:
@@ -403,7 +418,14 @@ class TextMarkEngine:
         """
         return self._residual_response(image, loc, absolute=False)
 
-    def _residual_response(self, image: NDArray[Any], loc: TextMarkLocation, *, absolute: bool) -> NDArray[Any] | None:
+    def _residual_response(
+        self,
+        image: NDArray[Any],
+        loc: TextMarkLocation,
+        *,
+        absolute: bool,
+        _fields: tuple[NDArray[Any], NDArray[Any], NDArray[Any]] | None = None,
+    ) -> NDArray[Any] | None:
         """Max-normalized uint8 local-luma residual in the located box, saturation-weighted.
 
         ``absolute=False`` keeps only the POSITIVE side -- the white top-hat, for a mark
@@ -415,7 +437,7 @@ class TextMarkEngine:
         _x, _y, bw, bh = loc.bbox
         if bh < 16 or bw < 16:
             return None
-        luma, sat, local_bg = self._roi_fields(image, loc)
+        luma, sat, local_bg = self._roi_fields(image, loc) if _fields is None else _fields
         residual = luma - local_bg
         resp = (np.abs(residual) if absolute else np.clip(residual, 0, None)) * (sat < c.max_saturation)
         peak = float(resp.max())
@@ -423,7 +445,13 @@ class TextMarkEngine:
             return None
         return (resp / peak * 255).astype(np.uint8)
 
-    def _detect_response(self, image: NDArray[Any], loc: TextMarkLocation) -> NDArray[Any] | None:
+    def _detect_response(
+        self,
+        image: NDArray[Any],
+        loc: TextMarkLocation,
+        *,
+        _fields: tuple[NDArray[Any], NDArray[Any], NDArray[Any]] | None = None,
+    ) -> NDArray[Any] | None:
         """The uint8 image the ladder sweep correlates the silhouette against, chosen by
         ``TextMarkConfig.detect_frontend``. ``binary`` runs no sweep and never reaches here."""
         frontend = self.config.detect_frontend
@@ -433,13 +461,17 @@ class TextMarkEngine:
                 return None
             return cv2.cvtColor(image_io.to_bgr(image[y : y + bh, x : x + bw]), cv2.COLOR_BGR2GRAY)
         if frontend == "contrast":
-            return self._residual_response(image, loc, absolute=True)
+            return self._residual_response(image, loc, absolute=True, _fields=_fields)
         if frontend == "tophat":
-            return self._residual_response(image, loc, absolute=False)
+            return self._residual_response(image, loc, absolute=False, _fields=_fields)
         raise ValueError(f"{frontend!r} has no ladder response (binary runs no sweep)")
 
     def _ladder_best(
-        self, image: NDArray[Any], loc: TextMarkLocation
+        self,
+        image: NDArray[Any],
+        loc: TextMarkLocation,
+        *,
+        response: NDArray[Any] | None = None,
     ) -> tuple[float, tuple[int, int, int, int] | None]:
         """Best TM_CCOEFF_NORMED of the mark's silhouette against its front-end response,
         and the ROI-local box (x0, y0, x1, y1) where that best match sits.
@@ -461,7 +493,7 @@ class TextMarkEngine:
         returns no box at all.
         """
         c = self.config
-        resp = self._detect_response(image, loc)
+        resp = self._detect_response(image, loc) if response is None else response
         sil = self._glyph_silhouette()
         if resp is None or sil is None:
             return (0.0, None)
@@ -551,7 +583,13 @@ class TextMarkEngine:
 
     # ── Mask ────────────────────────────────────────────────────────────
 
-    def extract_mask(self, image: NDArray[Any], loc: TextMarkLocation) -> NDArray[Any]:
+    def extract_mask(
+        self,
+        image: NDArray[Any],
+        loc: TextMarkLocation,
+        *,
+        _fields: tuple[NDArray[Any], NDArray[Any], NDArray[Any]] | None = None,
+    ) -> NDArray[Any]:
         """Build a box-sized uint8 mask (255 = watermark glyph) for ``loc``.
 
         Returns just the glyph mask of the located box (shape ``(loc.h, loc.w)``),
@@ -567,24 +605,14 @@ class TextMarkEngine:
         untouched (nothing brighter than its surroundings is masked there).
         """
         c = self.config
-        x, y, bw, bh = loc.bbox
+        _x, _y, bw, bh = loc.bbox
         # A degenerate ROI (a sliver from an extremely wide/short image) cannot hold
         # the mark and would feed cv2's GaussianBlur/morphology a ~1-px-tall array,
         # which can fault native code on some platforms. Skip the cv2 pipeline.
         if bh < 16 or bw < 16:
             return np.zeros((bh, bw), np.uint8)
-        # Normalize the ROI to 3-channel BGR (grayscale / BGRA would break axis=2).
-        roi = image_io.to_bgr(image[y : y + bh, x : x + bw]).astype(np.float32)
-
-        luma = roi.mean(axis=2)
-        sat = roi.max(axis=2) - roi.min(axis=2)
+        luma, sat, local_bg = self._roi_fields(image, loc) if _fields is None else _fields
         grayish = sat < c.max_saturation
-
-        # Local background model: a strong Gaussian blur (sigma ~ box height); the
-        # white top-hat (luma - local_bg) lights up bright thin strokes regardless
-        # of the absolute background level.
-        sigma = max(4.0, bh * 0.4)
-        local_bg = cv2.GaussianBlur(luma, (0, 0), sigmaX=sigma, sigmaY=sigma)
         tophat = luma - local_bg
 
         cand = grayish & (tophat > c.tophat_delta) & (luma > c.logo_min_luma)
@@ -645,11 +673,17 @@ class TextMarkEngine:
             )
             return TextMarkScan(None, None, 0)
         loc = self.locate(image)
-        box = self.extract_mask(image, loc)  # box-sized mask (== old full-frame cropped to bbox)
         _x, _y, bw, bh = loc.bbox
+        shared_fields = (
+            self._roi_fields(image, loc)
+            if bh >= 16 and bw >= 16 and c.detect_frontend in ("tophat", "contrast")
+            else None
+        )
+        box = self.extract_mask(image, loc, _fields=shared_fields)
         coverage = float((box > 0).sum()) / float(max(1, bw * bh))
         base = self.scale_base(image)
         match_box: tuple[int, int, int, int] | None = None
+        match_patch: NDArray[Any] | None = None
         if c.detect_frontend == "binary":
             # The coverage gate is a blob-AREA heuristic, so it applies only to the
             # front-end that binarizes; the continuous ones never build a blob. Below
@@ -657,11 +691,27 @@ class TextMarkEngine:
             # never consulted, so the score stays None here.
             if coverage >= c.detect_min_coverage:
                 score, match_box = _template_match_best(box, base, c)
+                if match_box is not None:
+                    x0, y0, x1, y1 = match_box
+                    match_patch = box[y0 : y1 + 1, x0 : x1 + 1]
             else:
                 score = None
         else:
-            score, match_box = self._ladder_best(image, loc)
-        return TextMarkScan(loc, box, base, frame=image.shape[:2], coverage=coverage, score=score, match_box=match_box)
+            resp = self._detect_response(image, loc, _fields=shared_fields)
+            score, match_box = self._ladder_best(image, loc, response=resp)
+            if resp is not None and match_box is not None:
+                x0, y0, x1, y1 = match_box
+                match_patch = resp[y0 : y1 + 1, x0 : x1 + 1]
+        return TextMarkScan(
+            loc,
+            box,
+            base,
+            frame=image.shape[:2],
+            coverage=coverage,
+            score=score,
+            match_box=match_box,
+            match_patch=match_patch,
+        )
 
     def _verdict(self, scan: TextMarkScan, *, provenance: bool) -> TextMarkDetection:
         """Apply the trust-level-dependent tail to a scan, as a fresh result object."""

@@ -16,7 +16,7 @@ Read this reference for environment setup, dependency recovery, CI behavior, and
 
 `maintain.sh` starts with `uv sync --all-extras`, so a lean environment is replaced whenever the gate runs. Syncing back down can leave `opencv-python-headless` half-removed: `import cv2` then succeeds against an empty namespace while `cv2.INTER_LINEAR` is gone, which surfaces as a suite that stalls or reports hundreds of unrelated failures. Repair it with `uv sync --frozen --extra dev --reinstall-package opencv-python-headless` rather than re-reading the diff. `opencv-python-headless`, `opencv-python` (from the dev group's `invisible-watermark`) and `opencv-contrib-python` (from PaddleX under `text-draft`, pinned at 4.10.0.84) all install into one `cv2` directory, so the `text-draft` extra and a `[tool.uv]` constraint hold all three at that version. Mixed versions made a fresh `uv sync --all-extras` fail with `partially initialized module 'cv2' has no attribute 'gapi_wip_gst_GStreamerPipeline'` until 2026-10-23; if it reappears after a PaddleX upgrade, move the pin to PaddleX's new version rather than reinstalling packages.
 
-Pyright is only meaningful with the extras its imports need. Scoped to `src/`, a lean environment reports `TrustMark`, `transformers` and `huggingface_hub` as unresolved, which reads as a type error and is not one; add `--extra trustmark --extra classify` before believing it.
+Pyright is only meaningful with the extras its imports need. Scoped to `src/`, a lean environment reports `TrustMark`, `transformers` and `huggingface_hub` as unresolved, which reads as a type error and is not one; add `--extra trustmark --extra diffusion --extra source-classify` before believing it.
 
 The optional TrustMark decoder downloads weights into its installed package directory. After pruning that extra, a leftover weights directory can make availability checks see an empty namespace package. If Pyright reports an unknown `TrustMark` import and `find_spec("trustmark")` returns a loader-less spec, remove that regenerable remnant from the active virtual environment and resync.
 
@@ -84,6 +84,22 @@ The published extras and Dependabot configuration carry matching bounds:
   [Module internals, C2PA](module-internals.md#c2pa). Recheck both positive
   certificate acceptance and negative credential, signature, and asset-binding
   validation when upgrading the reader; retain every SDK validation status.
+  The reader stays below 0.39: c2pa-python 0.39.0 (c2pa-rs 0.92) reports the
+  committed fixtures' valid signatures as `unknown` and accepts a rejected
+  signer certificate, which fails the C2PA validation suite on every CI target.
+  Lift the bound only for a release that passes that suite unchanged.
+
+The OpenCV headless pin follows PaddleX's contrib build, and Dependabot excludes
+newer headless builds until that shared runtime can move together. The lock
+regression checks that every OpenCV distribution uses the same build.
+
+C2PA lock constraints exclude incomplete binary releases only on affected operating
+systems. The regression reads the shipping CI matrix, selects each target's locked
+reader by its resolution markers, and verifies that a compatible wheel is present.
+It does not install or execute packages from another platform. Dependabot skips
+these incomplete C2PA versions because its grouped updates force a single version
+across all platforms; the platform-aware lock can retain a version where its
+wheels are available.
 
 Dependabot ignore entries mirror these compatibility bounds. Its failed
 2026-09-30 run named the active Python 3.11 interpreter in a generic resolver
@@ -93,11 +109,22 @@ reducing the supported Python range does not fix them.
 ## CI
 
 `.github/workflows/test.yml` runs Ruff, a test matrix over every supported Python
-minor with default plus development dependencies, cross-platform coverage at the
-oldest and newest minors, and a separate job that installs ffmpeg on Ubuntu to
-run the full-clip video test. Diffusion and model-running tests skip in that
-matrix; metadata, identification, visible removal, the DWT-DCT decoder, and the
-OpenCV eraser remain covered across operating systems.
+minor with default plus development dependencies and pytest-xdist, cross-platform coverage at the
+oldest and newest minors, and a separate Ubuntu job that activates the packaged
+offline FFmpeg/ffprobe pair on PATH to
+run the full-clip video test, the video fidelity probe, experimental Seedance
+profile and study integration tests, video audio and message tests, and the
+media removal benchmark tests. FFmpeg-dependent cases skip when those binaries are
+absent from the general matrix; pure study and profile tests remain active.
+Diffusion and model-running tests skip in that matrix; metadata, identification,
+visible removal, the DWT-DCT decoder, and the OpenCV eraser remain covered across
+operating systems. Each matrix job requires the offline video payload;
+`test_video_tools.py` then exercises real encoding, probing, audio muxing,
+Seedance delivery, and metadata stripping with an empty `PATH`.
+
+A `transport-contract-python-314` job installs only the runtime `pixels` and
+`heif` extras into a clean Python 3.14 environment and runs the versioned
+forensic-metadata, metadata-record, and pixel-evidence transport contract tests.
 
 A separate `security` job runs the `maintain.sh` lockfile scan, so an advisory
 without a released fix turns `main` red; see

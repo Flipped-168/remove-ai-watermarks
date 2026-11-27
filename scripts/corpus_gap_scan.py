@@ -49,18 +49,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
     from datetime import date
 
 import click
 from _corpus_scan import corpus_day, corpus_files, repair_jsonl_tail
 from _plain_console import Console, Table
 
+from remove_ai_watermarks._internal.c2pa import C2PA_STRUCTURAL_MARKERS
 from remove_ai_watermarks.identify import _metadata_region as identify_metadata_region
 from remove_ai_watermarks.identify import extract_provenance_evidence, identify_from_evidence
 from remove_ai_watermarks.metadata import (
     IPTC_AI_FIELD_MARKERS,
     IPTC_AI_MARKERS,
+    KLING_SEI_TAG,
     aigc_label_from_metadata,
+    app_generator_from_metadata,
     c2pa_marker_in,
     samsung_genai_in,
     scan_head,
@@ -79,22 +83,58 @@ MARKERS: tuple[bytes, ...] = (
     # AI source-type / labeling schemes that are meaningful by presence.
     b"trainedAlgorithmicMedia",
     b"AISystemUsed",
+    b"c2pa.ai-disclosure",
     b"hf-job-id",
-    # Distinctive multi-word generator strings only. Bare single words (Luma,
-    # Gemini, Sora, ...) are omitted: they collide with unrelated metadata prose
-    # (e.g. "Luma" in Lightroom's EnhanceDenoiseLumaAmount), defeating precision.
+    # Distinctive multi-word or domain-scoped generator strings only. Bare single
+    # words (Luma, Gemini, Sora, ...) are omitted: they collide with unrelated
+    # metadata prose (e.g. "Luma" in Lightroom's EnhanceDenoiseLumaAmount),
+    # defeating precision.
     b"Midjourney",
     b"Stable Diffusion",
     b"StableDiffusion",
     b"ComfyUI",
     b"Automatic1111",
+    b"InvokeAI",
     b"DALL-E",
+    b"gpt-image",
+    b"GPT Image",
     b"Ideogram AI",
     b"Adobe Firefly",
     b"Black Forest",
     b"volcengine",
+    b"Byteplus",
     b"Nano Banana",
     b"Stability AI",
+    b"DreamStudio",
+    b"NightCafe",
+    b"NovelAI",
+    b"reve.com",
+    b"Luma AI",
+    b"lumalabs",
+    b"Aphrodite AI",
+    b"Apple Image Playground",
+    b"Apple Photos Generative Edit",
+    b"Apple Photos Clean Up",
+    b"Grok Imagine",
+    b"Amazon Bedrock",
+    b"Higgsfield AI",
+    b"recraft.ai",
+    b"fal-ai",
+    b"Producer.ai",
+    b"Synchronicity Labs",
+    b"Runway AI",
+    b"Pruna AI",
+    b"Autoenhance.ai",
+    b"ks-c2pa-service",
+    b"Kling AI C2PA",
+    b"PhotoDirector",
+    b"Topaz Labs",
+    b"pixelbin.io",
+    b"Pixelcut",
+    b"vivo Albums",
+    b"Raw profile type app11",
+    b"C2PATXT",
+    b"BEGIN C2PA MANIFEST",
 )
 REPORT_FIELDS: tuple[str, ...] = (
     "report_schema_version",
@@ -139,20 +179,40 @@ def _row(rep, *, path: str, suffix: str, lib_version: str) -> dict[str, str]:  #
     }
 
 
+_LOWERED_MARKERS: tuple[tuple[str, bytes], ...] = tuple(
+    (marker.decode("latin-1", "replace"), marker.lower()) for marker in MARKERS
+)
+_STRUCTURAL_MEDIA_METADATA_KEYS: frozenset[str] = C2PA_STRUCTURAL_MARKERS | {"source_type"}
+
+
+def _c2pa_fields(mapping: Mapping[str, object]) -> dict[str, str]:
+    return {
+        "c2pa_issuer": str(mapping.get("issuer", "")),
+        "c2pa_claim_generator": str(mapping.get("claim_generator", "")),
+        "c2pa_actions": str(mapping.get("actions", "")),
+        "c2pa_source_type": str(mapping.get("source_type", "")),
+        "c2pa_validation": str(mapping.get("c2pa_validation_state", "")),
+    }
+
+
 def _marker_hits(region: bytes) -> list[str]:
     """Return high-precision marker labels found in one metadata region."""
     folded = region.lower()
-    hits = {marker.decode("latin-1", "replace") for marker in MARKERS if marker.lower() in folded}
+    hits = {label for label, lowered in _LOWERED_MARKERS if lowered in folded}
     if c2pa_marker_in(region):
         hits.add("C2PA/JUMBF")
     if aigc_label_from_metadata(region) is not None:
         hits.add("TC260 AIGC")
+    if app_generator_from_metadata(region) is not None:
+        hits.add("App AIGC disclosure")
     if any(marker in region for marker in IPTC_AI_MARKERS + IPTC_AI_FIELD_MARKERS):
         hits.add("IPTC AI disclosure")
     if samsung_genai_in(region) is not None:
         hits.add("Samsung genAIType")
     if xai_signature_in_metadata(region):
         hits.add("xAI signature pair")
+    if KLING_SEI_TAG in region:
+        hits.add("Kling SEI tag")
     return sorted(hits)
 
 
@@ -164,7 +224,7 @@ def _marker_hits_for_path(path: Path) -> list[str]:
         return []
 
 
-def _candidate_classes(rep: Any, hits: list[str]) -> list[str]:
+def _candidate_classes(rep: Any, hits: Sequence[str]) -> list[str]:
     """Classify review-worthy outcomes without treating them as proven bugs."""
     classes: list[str] = []
     if hits and not rep.is_ai_generated and not rep.signals:
@@ -188,12 +248,124 @@ def _files(corpus: Path, since: date | None) -> list[Path]:
     return corpus_files(corpus, since)
 
 
+def _audio_platform(markers: dict[str, str]) -> str:
+    from remove_ai_watermarks.video import _platform_from_video_metadata
+
+    if platform := _platform_from_video_metadata(markers):
+        return platform
+    for key in ("audio_generator", "exif_generator"):
+        if value := markers.get(key, "").strip():
+            return value
+    return ""
+
+
+def _media_marker_row(
+    *,
+    path: Path,
+    relative_path: str,
+    suffix: str,
+    lib_version: str,
+    is_ai: bool | None,
+    platform: str | None,
+    confidence: str,
+    metadata_markers: Mapping[str, object],
+) -> dict[str, str]:
+    from types import SimpleNamespace
+
+    markers_str = "|".join(metadata_markers.keys())
+    row = {
+        **_base_row(relative_path, suffix, lib_version),
+        "is_ai": str(is_ai),
+        "platform": platform or "",
+        "confidence": confidence,
+        "watermarks": markers_str,
+        "signals": markers_str,
+        **_c2pa_fields(metadata_markers),
+    }
+    hits = _marker_hits_for_path(path)
+    ai_signals = sorted(set(metadata_markers.keys()) - _STRUCTURAL_MEDIA_METADATA_KEYS)
+    summary = SimpleNamespace(
+        is_ai_generated=is_ai,
+        platform=platform or None,
+        signals=ai_signals,
+        integrity_clashes=(),
+    )
+    row["markers"] = "|".join(hits)
+    row["candidate_classes"] = "|".join(_candidate_classes(summary, hits))
+    return row
+
+
 def _scan_one(args: tuple[str, str, str]) -> dict[str, str]:
     """Scan one path in a worker process and always return a report row."""
+    from types import SimpleNamespace
+
+    from remove_ai_watermarks._internal.c2pa import markers_claim_ai
+    from remove_ai_watermarks._internal.constants import AUDIO_EXTENSIONS
+    from remove_ai_watermarks.audio import identify_audio
+    from remove_ai_watermarks.text import TEXT_EXTENSIONS, identify_text
+    from remove_ai_watermarks.video import VIDEO_EXTENSIONS, identify_video
+
     path_str, relative_path, lib_version = args
     path = Path(path_str)
     suffix = path.suffix.lower()
     try:
+        if suffix in VIDEO_EXTENSIONS:
+            vrep = identify_video(path, check_visible=False)
+            return _media_marker_row(
+                path=path,
+                relative_path=relative_path,
+                suffix=suffix,
+                lib_version=lib_version,
+                is_ai=vrep.is_ai_generated,
+                platform=vrep.platform,
+                confidence=vrep.confidence,
+                metadata_markers=vrep.metadata_markers,
+            )
+
+        if suffix in AUDIO_EXTENSIONS:
+            arep = identify_audio(path, check_invisible=False, scheme="auto")
+            is_ai = True if markers_claim_ai(arep.metadata_markers) else None
+            platform = _audio_platform(arep.metadata_markers)
+            return _media_marker_row(
+                path=path,
+                relative_path=relative_path,
+                suffix=suffix,
+                lib_version=lib_version,
+                is_ai=is_ai,
+                platform=platform,
+                confidence="high" if is_ai else "none",
+                metadata_markers=arep.metadata_markers,
+            )
+
+        if suffix in TEXT_EXTENSIONS:
+            trep = identify_text(path)
+            signals_str = "|".join(trep.signals)
+            markers_str = "|".join(trep.metadata_markers.keys())
+            conf = "none" if trep.confidence == "unknown" else trep.confidence
+            row = {
+                **_base_row(relative_path, suffix, lib_version),
+                "is_ai": str(trep.is_ai_generated),
+                "platform": trep.platform or "",
+                "confidence": conf,
+                "watermarks": markers_str or signals_str,
+                "signals": signals_str,
+                **_c2pa_fields(trep.c2pa_info),
+            }
+            try:
+                with path.open("rb") as handle:
+                    hits = _marker_hits(handle.read(1024 * 1024))
+            except OSError:
+                hits = []
+            text_summary = SimpleNamespace(
+                is_ai_generated=trep.is_ai_generated,
+                platform=trep.platform or ("text-provenance" if trep.signals else None),
+                signals=trep.signals,
+                integrity_clashes=(),
+            )
+            row["markers"] = "|".join(hits)
+            row["candidate_classes"] = "|".join(_candidate_classes(text_summary, hits))
+            return row
+
         evidence = extract_provenance_evidence(path)
         rep = identify_from_evidence(evidence)
     except Exception as exc:
@@ -201,21 +373,14 @@ def _scan_one(args: tuple[str, str, str]) -> dict[str, str]:
         row = _base_row(relative_path, suffix, lib_version)
         row["candidate_classes"] = "identify_error"
         row["error"] = f"{type(exc).__name__}: {exc}"[:300].replace("\n", " ")
-    else:
-        row = _row(rep, path=relative_path, suffix=suffix, lib_version=lib_version)
-        c2pa = evidence.c2pa_info
-        row.update(
-            c2pa_issuer=str(c2pa.get("issuer", "")),
-            c2pa_claim_generator=str(c2pa.get("claim_generator", "")),
-            c2pa_actions=str(c2pa.get("actions", "")),
-            c2pa_source_type=str(c2pa.get("source_type", "")),
-            c2pa_validation=str(c2pa.get("c2pa_validation_state", "")),
-        )
-        hits = _marker_hits(identify_metadata_region(evidence.scan))
-        row["markers"] = "|".join(hits)
-        row["candidate_classes"] = "|".join(_candidate_classes(rep, hits))
+        row["markers"] = "|".join(_marker_hits_for_path(path))
         return row
-    row["markers"] = "|".join(_marker_hits_for_path(path))
+
+    row = _row(rep, path=relative_path, suffix=suffix, lib_version=lib_version)
+    row.update(_c2pa_fields(evidence.c2pa_info))
+    hits = _marker_hits(identify_metadata_region(evidence.scan))
+    row["markers"] = "|".join(hits)
+    row["candidate_classes"] = "|".join(_candidate_classes(rep, hits))
     return row
 
 

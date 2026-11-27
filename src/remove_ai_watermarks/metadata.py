@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 from remove_ai_watermarks._internal.tc260_producers import uscc_of as uscc_of
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
     from pathlib import Path
 
 from remove_ai_watermarks._internal.constants import (
@@ -65,6 +65,19 @@ AI_METADATA_KEYS: frozenset[str] = frozenset(
 LOCAL_GENERATION_METADATA_KEYS: frozenset[str] = frozenset(
     AI_METADATA_KEYS & {"parameters", "prompt", "negative_prompt", "workflow", "comfyui", "invokeai_metadata", "dream"}
 )
+TOPAZ_VIDEO_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "topazcloud",
+        "topazcloud_provider",
+        "topazcloud_application",
+        "topazcloud_timestamp",
+        "videoai",
+        "videoai_provider",
+        "videoai_application",
+        "videoai_timestamp",
+    }
+)
+TOPAZ_AI_DESCRIPTION = b"AI-enhanced using Topaz Labs"
 
 AI_KEYWORDS: tuple[str, ...] = (
     "stable_diffusion",
@@ -142,10 +155,11 @@ _STREAMING_ISOBMFF_EXTS: frozenset[str] = frozenset({".mp4", ".mov", ".m4v", ".m
 
 # Non-ISOBMFF audio/video the ISOBMFF box walker can't reach (EBML / framed /
 # RIFF / Vorbis). remove_ai_metadata strips their container metadata losslessly
-# via ffmpeg (`-c copy`), so it needs ffmpeg on PATH for these.
+# via ffmpeg (`-c copy`), using system FFmpeg or the video extra bundle.
 _FFMPEG_STRIP_EXTS: frozenset[str] = frozenset(
     {".webm", ".mkv", ".mka", ".avi", ".flv", ".mp3", ".wav", ".flac", ".ogg", ".oga", ".opus", ".aac"}
 )
+_NON_IMAGE_MEDIA_EXTS: frozenset[str] = _STREAMING_ISOBMFF_EXTS | _FFMPEG_STRIP_EXTS
 
 # China's mandatory AI-content labeling (TC260, the national cybersecurity
 # standards committee). AI generators serving China embed an XMP block in the
@@ -357,6 +371,104 @@ def _riff_late_metadata(
     return bytes(out)
 
 
+def _gif_sub_block_payload(data: bytes | bytearray, start: int) -> bytes | None:
+    """Concatenate GIF data sub-blocks starting at ``start``."""
+    out = bytearray()
+    cursor = start
+    size = len(data)
+    while cursor < size:
+        block_len = data[cursor]
+        cursor += 1
+        if block_len == 0:
+            return bytes(out)
+        if cursor + block_len > size:
+            return None
+        out += data[cursor : cursor + block_len]
+        cursor += block_len
+    return None
+
+
+def _gif_extension_metadata(ext: bytes) -> bytes:
+    """Unpack one GIF comment (`0xFE`) or non-playback application (`0xFF`) extension."""
+    if len(ext) < 3 or ext[0] != 0x21:
+        return b""
+    label = ext[1]
+    if label == 0xFF and len(ext) >= 14 and ext[2] == 11:
+        app_id = ext[3:14]
+        if app_id in _GIF_PLAYBACK_APP_IDS or app_id == _GIF_ICC_APP_ID:
+            return b""
+        unpacked = _gif_sub_block_payload(ext, 14)
+        return app_id + (unpacked if unpacked is not None else ext[14:])
+    if label == 0xFE:
+        unpacked = _gif_sub_block_payload(ext, 2)
+        return unpacked if unpacked is not None else ext[2:]
+    return b""
+
+
+def _gif_late_metadata(
+    image_path: Path, window: int, *, max_total: int = 4 * 1024 * 1024, strict: bool = False
+) -> bytes:
+    """Payloads of GIF comment and non-playback application extensions at or past ``window``."""
+    out = bytearray()
+    try:
+        with open(image_path, "rb") as f:
+            header = f.read(13)
+            if len(header) < 13 or header[:6] not in (b"GIF87a", b"GIF89a"):
+                return b""
+            f.seek(0, 2)
+            file_size = f.tell()
+            packed = header[10]
+            pos = 13 + (3 * (2 ** ((packed & 0x07) + 1)) if packed & 0x80 else 0)
+
+            def skip_sub_blocks(start: int) -> int | None:
+                cursor = start
+                while cursor < file_size:
+                    f.seek(cursor)
+                    b_len = f.read(1)
+                    if not b_len:
+                        return None
+                    step = b_len[0]
+                    cursor += 1 + step
+                    if step == 0:
+                        return cursor if cursor <= file_size else None
+                return None
+
+            while pos < file_size and len(out) < max_total:
+                f.seek(pos)
+                intro = f.read(2)
+                if not intro or intro[0] == 0x3B:
+                    break
+                if intro[0] == 0x2C:
+                    f.seek(pos)
+                    desc = f.read(10)
+                    if len(desc) < 10:
+                        break
+                    local_packed = desc[9]
+                    table = 3 * (2 ** ((local_packed & 0x07) + 1)) if local_packed & 0x80 else 0
+                    end = skip_sub_blocks(pos + 10 + table + 1)
+                    if end is None:
+                        break
+                    pos = end
+                    continue
+                if intro[0] != 0x21 or len(intro) < 2:
+                    break
+                label = intro[1]
+                end = skip_sub_blocks(pos + 2)
+                if end is None:
+                    break
+                if pos >= window and label in (0xFE, 0xFF):
+                    seg_len = min(end - pos, max_total - len(out))
+                    f.seek(pos)
+                    out += _gif_extension_metadata(f.read(seg_len))
+                pos = end
+    except OSError as exc:
+        if strict:
+            raise
+        logger.debug("GIF late-metadata scan failed on %s: %s", image_path, exc)
+        return b""
+    return bytes(out)
+
+
 def _stat_key(image_path: Path) -> tuple[str, int, int] | None:
     """Cache key identifying this file's exact CONTENT, or None when it cannot stat.
 
@@ -419,12 +531,21 @@ def _scan_head_impl(image_path: Path, size: int) -> bytes:
         region = isobmff.scan_c2pa_region(image_path)
         if region:
             head += region
-    elif head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) == size:
+    elif head[:8] == PNG_SIGNATURE and len(head) == size:
         # len(head) == size means the file is at least `size` bytes, so metadata
         # chunks may lie beyond the window; otherwise the whole PNG is in `head`.
         head += _png_late_metadata(image_path, size)
     elif head[:4] == b"RIFF" and head[8:12] in _RIFF_LATE_SCAN_FORMS and len(head) == size:
         head += _riff_late_metadata(image_path, size)
+    elif head[:6] in (b"GIF87a", b"GIF89a"):
+        # Unpack all GIF metadata extensions (window=0) so tokens split across
+        # 255-byte sub-block boundaries inside the head are contiguous too.
+        head += _gif_late_metadata(image_path, 0)
+    elif head[:4] == b"\x1aE\xdf\xa3":
+        from remove_ai_watermarks._internal.ebml import c2pa_attachment_payloads
+
+        for blob in c2pa_attachment_payloads(image_path):
+            head += blob
     head += _decoder_visible_text(image_path, head)
     return head
 
@@ -460,13 +581,19 @@ def _decoder_visible_text(image_path: Path, head: bytes) -> bytes:
         from PIL import Image
 
         with Image.open(image_path) as img:
-            values = [value for key, value in img.info.items() if key not in _DECODER_BINARY_KEYS]
+            items = [(str(key), value) for key, value in img.info.items() if key not in _DECODER_BINARY_KEYS]
     except Exception as exc:  # a container PIL cannot open: the raw scan stands alone
         logger.debug("decoder-visible text unavailable for %s: %s", image_path, exc)
         return b""
 
     out = bytearray()
-    for value in values:
+    for key, value in items:
+        if key.strip().casefold() == "raw profile type app11" and isinstance(value, str):
+            from remove_ai_watermarks._internal.c2pa import raw_app11_jumbf_bytes
+
+            if jumbf := raw_app11_jumbf_bytes(value):
+                out += b"\x00" + jumbf
+                continue
         if isinstance(value, str):
             encoded = value.encode("utf-8", "replace")
         elif isinstance(value, bytes):
@@ -480,25 +607,32 @@ def _decoder_visible_text(image_path: Path, head: bytes) -> bytes:
 
 
 def has_ai_metadata(image_path: Path) -> bool:
-    """Check if an image contains AI-generation metadata.
+    """Check supported image, video, or audio containers for AI metadata.
 
     Args:
-        image_path: Path to the image.
+        image_path: Path to the media file.
 
     Returns:
         True if AI metadata is detected.
     """
     from PIL import Image
 
+    from remove_ai_watermarks._internal.audio_creation import audio_creation_tool
+
+    if audio_creation_tool(image_path) is not None:
+        return True
+
     # PIL may not handle AVIF/HEIF/JPEG-XL without the optional plugins, and a
     # third-party plugin autoload can raise a non-OSError (e.g. ModuleNotFoundError),
     # so any open failure falls through to the binary scan.
+    exif_candidates: list[str] = []
     try:
         with Image.open(image_path) as img:
             for key in img.info:
                 if isinstance(key, str) and _is_ai_key(key):
                     return True
-            exif_bytes = img.info.get("exif")
+            exif_bytes = exif_bytes_from_image(img)
+            exif_candidates = _exif_generator_candidates(img.info, exif_bytes)
         if exif_bytes and any(_app_metadata_evidence(exif_bytes)):
             return True
     except Exception as exc:
@@ -533,6 +667,23 @@ def has_ai_metadata(image_path: Path) -> bool:
     # Higgsfield job marker (hf-job-id PNG text chunk).
     if huggingface_job(image_path):
         return True
+    from remove_ai_watermarks._internal.ebml import EBML_MAGIC, c2pa_attachment_payloads, scan_ebml_av1_ai_obus
+    from remove_ai_watermarks._internal.isobmff import ai_metadata_tags, is_isobmff, scan_isobmff_video_sei
+
+    if is_isobmff(data):
+        if ai_metadata_tags(image_path):
+            return True
+        sei_quick = scan_isobmff_video_sei(image_path, stop_on_first_kling=True)
+        if sei_quick.kling_tag_offsets or sei_quick.ai_sei_spans or sei_quick.av1_obu_patches:
+            return True
+    elif data[:4] == EBML_MAGIC and (
+        c2pa_attachment_payloads(image_path) or scan_ebml_av1_ai_obus(image_path, stop_on_first=True)
+    ):
+        return True
+    if image_path.suffix.lower() not in _NON_IMAGE_MEDIA_EXTS:
+        head_full = scan_head(image_path)
+        if generator_from_metadata(exif_candidates, head_full) is not None:
+            return True
     # xAI / Grok signature + UUID pair, including container-native transcodes.
     return xai_signature(image_path)
 
@@ -808,12 +959,25 @@ def _samsung_genai_impl(image_path: Path) -> int | None:
     return samsung_genai_in(data)
 
 
+_CLI_FLAG_GARBAGE_RE = re.compile(r"^-[A-Za-z0-9_:-]+=")
+_CANVA_XMP_AIGC_RE = re.compile(
+    r'ContainsAiGeneratedContent(?::ContainsAiGeneratedContent)?\s*=\s*["\'](?:Yes|True)["\']',
+    re.IGNORECASE,
+)
+_META_XMP_PUBLISHER_RE = re.compile(r"<dc:publisher>\s*<rdf:(?:Bag|Seq)>\s*<rdf:li>\s*Meta\s*</rdf:li>")
+_XMP_IPTC_SOURCE_TYPE_RE = re.compile(
+    rb"DigitalSourceType(?:\s*=\s*[\"']|\s*>)[^<\"']*?"
+    rb"(compositeWithTrainedAlgorithmicMedia|trainedAlgorithmicMedia|compositeSynthetic)",
+    re.IGNORECASE,
+)
+
+
 def iptc_ai_system_in(data: bytes) -> str | None:
     """Return an IPTC 2025.1 AI-disclosure note from collected metadata bytes."""
     if not any(marker in data for marker in IPTC_AI_FIELD_MARKERS):
         return None
     match = re.search(rb"AISystemUsed[=:\s]*[\"'>]\s*([^<\"']{1,120})", data)
-    if match and (value := match.group(1).decode("utf-8", "replace").strip()):
+    if match and (value := match.group(1).decode("utf-8", "replace").strip()) and not _CLI_FLAG_GARBAGE_RE.match(value):
         return value
     return "fields present"
 
@@ -898,18 +1062,18 @@ def synthid_source(image_path: Path, *, c2pa_info: dict[str, Any] | None = None)
     return ", ".join(matched) if matched else None
 
 
+_XMP_GENERATOR_RE = re.compile(rb"(?:CreatorTool|photoshop:Credit)[>\"'=\s]{1,4}([^<\"']{1,80})")
+
+
 def generator_from_metadata(candidates: Iterable[str], scan: bytes = b"") -> str | None:
     """Return a known AI generator from collected EXIF, PNG, or XMP values."""
     from remove_ai_watermarks._internal.constants import AI_GENERATOR_TOKENS
 
-    if app_generator := app_generator_from_metadata(scan):
+    if scan and (app_generator := app_generator_from_metadata(scan)):
         return app_generator
 
-    creator_tools = (
-        match.group(1).decode("latin1", "replace")
-        for match in re.finditer(rb"CreatorTool[>\"'=\s]{1,4}([^<\"']{1,80})", scan)
-    )
-    for value in itertools.chain(candidates, creator_tools):
+    xmp_generators = (match.group(1).decode("latin1", "replace") for match in _XMP_GENERATOR_RE.finditer(scan))
+    for value in itertools.chain(candidates, xmp_generators):
         if app_generator := app_generator_from_metadata(value):
             return app_generator
         if structured_generator := _structured_generator_from_metadata(value):
@@ -963,12 +1127,30 @@ _APP_PRODUCT_RE = re.compile(r'"product"\s*:\s*"([a-z0-9_]+)"', re.IGNORECASE)
 _APP_EXPORT_TYPE_RE = re.compile(r'"exportType"\s*:\s*"([a-z0-9_]+)"', re.IGNORECASE)
 _APP_AIGC_LABEL_RE = re.compile(r'"aigc_label_type"\s*:\s*[12](?=\s*[,}])', re.IGNORECASE)
 _APP_AIGC_TYPE_RE = re.compile(r'"aigc_type"\s*:\s*1(?=\s*[,}])', re.IGNORECASE)
+_CAPCUT_AI_FLAG_RE = re.compile(
+    r'"(?:'
+    r"is_ai_lyric|is_aimusic_mv|is_use_ai_image_generation|is_use_ai_video_generation|"
+    r"is_use_aimusic_bgm|is_use_aimusic_vocal|is_use_jichuang_mode_in_ai_writer|"
+    r"is_use_voice_clone"
+    r')"\s*:\s*(?:1|"1"|true)(?=\s*[,}])',
+    re.IGNORECASE,
+)
+
+
+_APP_METADATA_BYTES_HINT_RE = re.compile(
+    rb"product|aigc_info|ContainsAiGeneratedContent|dc:publisher",
+    re.IGNORECASE,
+)
 
 
 def _normalized_app_metadata(value: object) -> str:
     if isinstance(value, bytes):
+        if not value or _APP_METADATA_BYTES_HINT_RE.search(value) is None:
+            return ""
         text = value.decode("latin-1", "ignore")
     elif isinstance(value, str):
+        if not value:
+            return ""
         text = value
     else:
         return ""
@@ -978,6 +1160,8 @@ def _normalized_app_metadata(value: object) -> str:
 def _app_metadata_evidence(value: object) -> tuple[str | None, str | None]:
     """Return removable product provenance and stronger AI-origin evidence."""
     normalized = _normalized_app_metadata(value)
+    if not normalized:
+        return None, None
     products = tuple(match.group(1).lower() for match in _APP_PRODUCT_RE.finditer(normalized))
     provenance = next(
         (_APP_PROVENANCE_PRODUCTS[product] for product in products if product in _APP_PROVENANCE_PRODUCTS), None
@@ -987,11 +1171,24 @@ def _app_metadata_evidence(value: object) -> tuple[str | None, str | None]:
     generator = None
     if set(products).intersection({"dreamina", "dreamina_oversea"}) and "generation" in export_types:
         generator = "ByteDance Dreamina"
+    elif set(products).intersection({"vicut", "lv"}) and _CAPCUT_AI_FLAG_RE.search(normalized):
+        generator = "ByteDance CapCut AI"
     elif '"aigc_info"' in normalized.lower():
         if "aweme" in products and _APP_AIGC_TYPE_RE.search(normalized):
             generator = "ByteDance Aweme AI"
         elif _APP_AIGC_LABEL_RE.search(normalized):
             generator = "Embedded app AIGC disclosure"
+    elif "ContainsAiGeneratedContent" in normalized and _CANVA_XMP_AIGC_RE.search(normalized):
+        generator = "Canva"
+    elif (
+        "dc:publisher" in normalized
+        and _META_XMP_PUBLISHER_RE.search(normalized)
+        and any(
+            marker in normalized
+            for marker in ("trainedAlgorithmicMedia", "compositeWithTrainedAlgorithmicMedia", "compositeSynthetic")
+        )
+    ):
+        generator = "Meta AI"
     return provenance, generator
 
 
@@ -1016,36 +1213,19 @@ def app_generator_from_metadata(value: str | bytes) -> str | None:
     return _app_metadata_evidence(value)[1]
 
 
-def exif_generator(image_path: Path) -> str | None:
-    """Return an AI-generator name from the EXIF ``Software`` / XMP ``CreatorTool``
-    field (or a PNG text chunk), if it matches a known generator (see
-    ``AI_GENERATOR_TOKENS``), else None.
-
-    Cross-format: EXIF is read via PIL + piexif for any container PIL can open
-    (JPEG/WebP/AVIF/PNG); an XMP ``CreatorTool`` raw-byte scan additionally covers
-    HEIF/JPEG-XL that PIL can't open without plugins. PNG ``tEXt`` chunks are read
-    too -- NovelAI stamps its generator in ``Software``/``Source``/``Title`` text
-    chunks rather than EXIF. Only AI tokens match, so ordinary editors (plain
-    "Adobe Photoshop", "GIMP") are not flagged.
-    """
+def _exif_generator_candidates(info: Mapping[Any, Any], exif_bytes: bytes | None) -> list[str]:
+    """Collect candidate generator strings from decoded image info and raw EXIF bytes."""
     candidates: list[str] = []
-
-    # EXIF Software / Artist / ImageDescription (0th IFD) via PIL exif bytes,
-    # plus PNG text chunks (NovelAI writes Software/Source/Title there, not EXIF).
-    try:
+    # PNG tEXt/iTXt chunks land in img.info too (same idiom as the other
+    # PNG-text readers in this module); NovelAI stamps Software/Source/Title.
+    for key in ("Software", "Source", "Title", "Description"):
+        value = info.get(key)
+        if isinstance(value, str) and value:
+            candidates.append(value)
+    if exif_bytes:
         import piexif
-        from PIL import Image
 
-        with Image.open(image_path) as img:
-            info = img.info
-            exif_bytes = exif_bytes_from_image(img)
-            # PNG tEXt/iTXt chunks land in img.info too (same idiom as the other
-            # PNG-text readers in this module); NovelAI stamps Software/Source/Title.
-            for key in ("Software", "Source", "Title", "Description"):
-                value = info.get(key)
-                if isinstance(value, str) and value:
-                    candidates.append(value)
-        if exif_bytes:
+        with contextlib.suppress(Exception):
             loaded = piexif.load(exif_bytes)
             tags = loaded.get("0th", {})
             exif_tags: dict[int, Any] = loaded.get("Exif") or {}
@@ -1064,6 +1244,30 @@ def exif_generator(image_path: Path) -> str | None:
             user_comment = exif_tags.get(piexif.ExifIFD.UserComment)
             if isinstance(user_comment, bytes):
                 candidates.append(user_comment.decode("latin1", "replace"))
+    return candidates
+
+
+def exif_generator(image_path: Path) -> str | None:
+    """Return an AI-generator name from the EXIF ``Software`` / XMP ``CreatorTool``
+    field (or a PNG text chunk), if it matches a known generator (see
+    ``AI_GENERATOR_TOKENS``), else None.
+
+    Cross-format: EXIF is read via PIL + piexif for any container PIL can open
+    (JPEG/WebP/AVIF/PNG); an XMP ``CreatorTool`` raw-byte scan additionally covers
+    HEIF/JPEG-XL that PIL can't open without plugins. PNG ``tEXt`` chunks are read
+    too -- NovelAI stamps its generator in ``Software``/``Source``/``Title`` text
+    chunks rather than EXIF. Only AI tokens match, so ordinary editors (plain
+    "Adobe Photoshop", "GIMP") are not flagged.
+    """
+    candidates: list[str] = []
+
+    # EXIF Software / Artist / ImageDescription (0th IFD) via PIL exif bytes,
+    # plus PNG text chunks (NovelAI writes Software/Source/Title there, not EXIF).
+    try:
+        from PIL import Image
+
+        with Image.open(image_path) as img:
+            candidates = _exif_generator_candidates(img.info, exif_bytes_from_image(img))
     except Exception as exc:  # unopenable format / malformed EXIF
         logger.debug("EXIF generator read failed for %s: %s", image_path, exc)
 
@@ -1187,6 +1391,10 @@ def xai_signature_in_metadata(data: bytes) -> bool:
     names inside one APP segment or RDF description; an unrelated XMP UUID must not
     complete the pair.
     """
+    from remove_ai_watermarks._internal.isobmff import isobmff_xai_signature_in_region
+
+    if isobmff_xai_signature_in_region(data):
+        return True
     payloads = _jpeg_app_payloads(data)
     if payloads:
         return any(
@@ -1346,10 +1554,10 @@ def _scrub_ai_exif(exif_dict: dict[str, Any]) -> list[str]:
 
 
 def get_ai_metadata(image_path: Path) -> dict[str, str]:
-    """Extract AI-related metadata from an image.
+    """Extract supported AI declarations from an image, video, or audio file.
 
     Args:
-        image_path: Path to the image.
+        image_path: Path to the media file.
 
     Returns:
         Dictionary of AI metadata key-value pairs.
@@ -1359,6 +1567,10 @@ def get_ai_metadata(image_path: Path) -> dict[str, str]:
     from remove_ai_watermarks._internal.c2pa import extract_c2pa_info, soft_binding_vendors_in, synthid_verdict
 
     result: dict[str, str] = {}
+    from remove_ai_watermarks._internal.audio_creation import audio_creation_tool
+
+    if tool := audio_creation_tool(image_path):
+        result["audio_generator"] = tool
 
     # PIL may not open AVIF/HEIF/JPEG-XL without optional plugins (and a
     # third-party plugin autoload can raise a non-OSError); fall through to the
@@ -1386,6 +1598,7 @@ def get_ai_metadata(image_path: Path) -> dict[str, str]:
     for key in (
         "c2pa_manifest",
         "claim_generator",
+        "ai_tool",
         "c2pa_spec",
         "issuer",
         "source_type",
@@ -1435,17 +1648,62 @@ def get_ai_metadata(image_path: Path) -> dict[str, str]:
     if app_generator:
         result.setdefault("app_aigc", f"App AIGC disclosure ({app_generator})")
 
-    # Kling's encoder tag, an H.264 SEI message in the first video sample.
-    if KLING_SEI_TAG in app_scan:
+    # Kling's encoder tag, an H.264/HEVC SEI user_data_unregistered message.
+    from remove_ai_watermarks._internal import isobmff
+
+    sei_scan = (
+        isobmff.scan_isobmff_video_sei(image_path, stop_on_first_kling=True)
+        if isobmff.is_isobmff(app_scan[:8])
+        else None
+    )
+    if (sei_scan is not None and sei_scan.kling_tag_offsets) or (
+        (sei_scan is None or not sei_scan.has_parsed_tracks) and KLING_SEI_TAG in app_scan
+    ):
         result.setdefault("kling_sei", "Kling AI encoder tag (H.264 SEI kling-ai)")
+    if sei_scan is not None and sei_scan.ai_sei_spans:
+        result.setdefault("ai_sei", "AI provenance payload in H.264/HEVC SEI")
+    if sei_scan is not None and sei_scan.av1_obu_patches:
+        result.setdefault("ai_obu", "AI provenance payload in AV1 OBU_METADATA")
+    if isobmff.is_isobmff(app_scan[:8]) and re.search(rb"urn:c2pa:", app_scan, re.IGNORECASE):
+        result.setdefault("c2pa_manifest", "fMP4 C2PA emsg segment provenance (urn:c2pa:)")
+
+    from remove_ai_watermarks._internal.ebml import EBML_MAGIC, c2pa_attachment_payloads, scan_ebml_av1_ai_obus
+
+    if app_scan[:4] == EBML_MAGIC:
+        if c2pa_blobs := c2pa_attachment_payloads(image_path):
+            from remove_ai_watermarks._internal.c2pa import parse_c2pa_chunk
+
+            for blob in c2pa_blobs:
+                mkv_c2pa: dict[str, Any] = {}
+                parse_c2pa_chunk(blob, mkv_c2pa)
+                for key, val in mkv_c2pa.items():
+                    if key not in {"timestamps", "timestamp"}:
+                        result.setdefault(key, str(val))
+        if scan_ebml_av1_ai_obus(image_path, stop_on_first=True):
+            result.setdefault("ai_obu", "AI provenance payload in AV1 OBU_METADATA")
 
     # xAI / Grok signature pair in EXIF or an equivalent container-native field.
     if xai_signature(image_path):
         result.setdefault("xai_signature", "xAI/Grok signature (UUID + Signature blob)")
 
-    # IPTC 2025.1 AI-disclosure XMP fields (Iptc4xmpExt:AISystemUsed etc.).
+    # IPTC 2025.1 AI-disclosure XMP fields (Iptc4xmpExt:AISystemUsed etc.) and
+    # standalone IPTC DigitalSourceType XMP packets (Meta, Canva, Adobe Premiere).
     if system := iptc_ai_system(image_path):
         result.setdefault("ai_system", f"IPTC 2025.1 AI disclosure ({system})")
+    if (b"<x:xmpmeta" in app_scan or b"<?xpacket" in app_scan or b"Iptc4xmpExt:" in app_scan) and (
+        xmp_st_match := _XMP_IPTC_SOURCE_TYPE_RE.search(app_scan)
+    ):
+        st_token = xmp_st_match.group(1).lower()
+        iptc_source_label = (
+            "compositeWithTrainedAlgorithmicMedia (AI-enhanced)"
+            if st_token == b"compositewithtrainedalgorithmicmedia"
+            else (
+                "compositeSynthetic (AI-generated)"
+                if st_token == b"compositesynthetic"
+                else "trainedAlgorithmicMedia (AI-generated)"
+            )
+        )
+        result.setdefault("source_type", iptc_source_label)
 
     # Higgsfield job marker (hf-job-id PNG text chunk); key name kept for compatibility.
     if job := huggingface_job(image_path):
@@ -1453,6 +1711,8 @@ def get_ai_metadata(image_path: Path) -> dict[str, str]:
     # Samsung Galaxy AI editing marker (genAIType in PhotoEditor_Re_Edit_Data).
     if (genai := samsung_genai(image_path)) is not None:
         result.setdefault("samsung_genai", f"Samsung Galaxy AI editing marker (genAIType={genai})")
+    if image_path.suffix.lower() not in _NON_IMAGE_MEDIA_EXTS and (generator := exif_generator(image_path)):
+        result.setdefault("exif_generator", generator[:200] + ("…" if len(generator) > 200 else ""))
     return result
 
 
@@ -1462,19 +1722,21 @@ def _strip_with_ffmpeg(source_path: Path, output_path: Path) -> Path:
     Uses a lossless stream copy (``-c copy``), so codec data is untouched and only
     container-level tags/chapters are dropped -- the metadata strip for WebM /
     Matroska (EBML), MP3 (ID3), WAV / FLAC / OGG (RIFF / Vorbis comments) that the
-    ISOBMFF box walker cannot reach. Requires ffmpeg on PATH (raises if absent).
+    ISOBMFF box walker cannot reach. Uses system FFmpeg or the video extra bundle.
     The output extension should match the source so ``-c copy`` can re-mux.
     """
-    import shutil
     import subprocess
 
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        raise RuntimeError(
-            f"ffmpeg is required to strip metadata from {source_path.suffix} files but was not found on "
-            "PATH; install ffmpeg (e.g. `brew install ffmpeg`) or re-encode the file with another tool"
-        )
+    from remove_ai_watermarks._internal.ebml import attachment_ordinals, scrub_ebml_av1_ai_obus
     from remove_ai_watermarks.video_encoding import atomic_video_output
+    from remove_ai_watermarks.video_tools import require_video_tool
+
+    ffmpeg = require_video_tool("ffmpeg")
+    total_attachments, c2pa_ords = attachment_ordinals(source_path)
+    attachment_exclusions: list[str] = []
+    for ord_idx in c2pa_ords:
+        attachment_exclusions.extend(["-map", f"-0:t:{ord_idx}"])
+    kept_attachment_tags = ["-map_metadata:s:t", "0:s:t"] if total_attachments > len(c2pa_ords) else []
 
     cmd = [
         ffmpeg,
@@ -1485,8 +1747,10 @@ def _strip_with_ffmpeg(source_path: Path, output_path: Path) -> Path:
         str(source_path),
         "-map",
         "0",
+        *attachment_exclusions,
         "-map_metadata",
         "-1",
+        *kept_attachment_tags,
         "-map_chapters",
         "-1",
         "-c",
@@ -1498,8 +1762,33 @@ def _strip_with_ffmpeg(source_path: Path, output_path: Path) -> Path:
         )
         if result.returncode != 0:
             raise RuntimeError(f"ffmpeg failed to strip metadata from {source_path}: {result.stderr.strip()[:300]}")
+        if temporary_output.suffix.lower() in {".mkv", ".webm"}:
+            scrub_ebml_av1_ai_obus(temporary_output)
     logger.info("Stripped container metadata via ffmpeg -> %s", output_path)
     return output_path
+
+
+def payload_carries_ai_metadata(raw: bytes) -> bool:
+    """Return True when a raw metadata byte payload carries canonical AI provenance markers."""
+    from remove_ai_watermarks._internal.constants import AI_GENERATOR_TOKENS
+
+    if (
+        c2pa_marker_in(raw)
+        or any(marker in raw for marker in AIGC_MARKERS)
+        or any(marker in raw for marker in IPTC_AI_MARKERS)
+        or any(marker in raw for marker in IPTC_AI_FIELD_MARKERS)
+        or xai_signature_in_metadata(raw)
+        or samsung_genai_in(raw) is not None
+        or generator_from_metadata((), raw) is not None
+        or _is_aigc_exif_value(raw)
+        or any(_app_metadata_evidence(raw))
+    ):
+        return True
+    text = raw.decode("utf-8", errors="ignore").strip("\x00 ")
+    if not text:
+        return False
+    lower = text.lower()
+    return _is_ai_value(text) or any(tok in lower for tok in AI_GENERATOR_TOKENS)
 
 
 def _jpeg_app_carries_ai(marker: int, payload: bytes) -> bool:
@@ -1523,6 +1812,7 @@ def _jpeg_app_carries_ai(marker: int, payload: bytes) -> bool:
             or any(m in payload for m in IPTC_AI_MARKERS)
             or any(m in payload for m in IPTC_AI_FIELD_MARKERS)
             or xai_signature_in_metadata(payload)
+            or generator_from_metadata((), payload) is not None
         )
     ):
         return True
@@ -2022,18 +2312,20 @@ def remove_ai_metadata(
     output_path: Path | None = None,
     keep_standard: bool = True,
 ) -> Path:
-    """Remove AI-generation metadata from an image.
+    """Remove supported AI metadata from an image, video, or audio file.
 
     Strips EXIF AI tags, PNG text chunks, and C2PA provenance manifests
-    while optionally preserving standard metadata (Author, Title, etc.).
+    while optionally preserving standard image metadata (Author, Title, etc.).
+    ISOBMFF uses targeted patches; the ffmpeg stream-copy route drops all
+    container tags and chapters, including ordinary ones.
 
     Args:
-        source_path: Path to the source image.
+        source_path: Path to the source media file.
         output_path: Output path (None = overwrite source).
-        keep_standard: If True, preserve standard metadata fields.
+        keep_standard: If True, preserve standard image metadata fields.
 
     Returns:
-        Path to the cleaned image.
+        Path to the cleaned media file.
     """
     import piexif
     from PIL import Image
@@ -2051,18 +2343,19 @@ def remove_ai_metadata(
     # needed for XMP/EXIF inside mdat/idat. Route the remaining formats by suffix
     # OR by an ``ftyp`` content sniff.
     from remove_ai_watermarks._internal.isobmff import (
-        blank_ai_exif_tokens,
-        blank_ai_xmp_packets,
-        blank_tc260_aigc_tags,
         is_isobmff,
-        strip_c2pa_boxes,
+        strip_isobmff_image_file,
         strip_isobmff_media_file,
     )
 
     with open(source_path, "rb") as f:
         head = f.read(26)
     if source_path.suffix.lower() in _STREAMING_ISOBMFF_EXTS and is_isobmff(head):
-        stripped, native_ai_blanked = strip_isobmff_media_file(source_path, output_path)
+        from remove_ai_watermarks._internal.audio_creation import audio_creation_tool
+
+        stripped, native_ai_blanked = strip_isobmff_media_file(
+            source_path, output_path, strip_audio_comments=audio_creation_tool(source_path) is not None
+        )
         logger.info(
             "Stream-blanked %d AI-provenance box(es) and %d native AI metadata tag(s) → %s",
             stripped,
@@ -2071,20 +2364,9 @@ def remove_ai_metadata(
         )
         return output_path
     if source_path.suffix.lower() in _ISOBMFF_EXTS or is_isobmff(head):
-        data = source_path.read_bytes()
-        # Top-level uuid/jumb boxes (C2PA + AI-label XMP), then the meta-box items
-        # the top-level stripper can't reach (HEIF/AVIF store them in mdat/idat):
-        # Native TC260 tags, AI-label XMP packets, and AI-generator tokens in an
-        # Exif item are blanked in place (same length) so box sizes and iloc /
-        # media offsets stay valid and the coded content is untouched.
-        cleaned, stripped = strip_c2pa_boxes(data)
-        cleaned, tc260_blanked = blank_tc260_aigc_tags(cleaned)
-        cleaned, blanked = blank_ai_xmp_packets(cleaned)
-        cleaned, exif_blanked = blank_ai_exif_tokens(cleaned)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(cleaned)
+        stripped, tc260_blanked, blanked, exif_blanked = strip_isobmff_image_file(source_path, output_path)
         logger.info(
-            "Stripped %d AI-provenance box(es), blanked %d native TC260 tag(s) + "
+            "Stream-stripped %d AI-provenance box(es), blanked %d native TC260 tag(s) + "
             "%d meta-box XMP packet(s) + %d EXIF token(s) → %s",
             stripped,
             tc260_blanked,
@@ -2119,9 +2401,13 @@ def remove_ai_metadata(
         return output_path
 
     if head[:4] in (b"II*\x00", b"MM\x00*"):
-        # TIFF and DNG: re-saving through Pillow would write PNG bytes under the TIFF
-        # name and flatten pages, bit depth and raw data. Refuse rather than damage it.
-        raise ValueError(f"metadata removal does not support TIFF/DNG containers: {source_path.name}")
+        from remove_ai_watermarks._internal.tiff_strip import strip_tiff_metadata_lossless
+
+        if strip_tiff_metadata_lossless(source_path, output_path, keep_standard=keep_standard):
+            return output_path
+        raise ValueError(f"could not walk TIFF/DNG structure losslessly: {source_path.name}")
+    if head[:4] in (b"II+\x00", b"MM\x00+"):
+        raise ValueError(f"metadata removal does not support BigTIFF containers: {source_path.name}")
 
     # JPEG: strip AI metadata at the byte level so the DCT scan (the pixels) is NOT
     # re-encoded. The PIL open+save path below is lossy for JPEG (a q95 re-encode that
@@ -2349,4 +2635,6 @@ SAMSUNG_EDITOR_MARKER = _SAMSUNG_EDITOR_MARKER
 read_file_tail = _read_file_tail
 png_late_metadata = _png_late_metadata
 riff_late_metadata = _riff_late_metadata
+gif_late_metadata = _gif_late_metadata
+gif_extension_metadata = _gif_extension_metadata
 exif_text = _exif_text

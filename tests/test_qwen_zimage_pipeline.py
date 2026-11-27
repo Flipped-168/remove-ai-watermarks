@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -537,6 +538,47 @@ def test_face_composite_preserves_every_pixel_outside_mask():
     assert np.all(result[12:20, 12:20] == 240)
 
 
+@pytest.mark.parametrize("cast", [(30, -12, -18), (-20, 10, 25), (0, 0, 0)])
+@pytest.mark.parametrize("spatial_cast", [False, True])
+def test_face_stage_matches_global_tone_without_losing_regenerated_detail(monkeypatch, cast, spatial_cast):
+    """Independent global/face colors must not become a patch at the jaw mask."""
+    from remove_ai_watermarks._internal.qwen_zimage_pipeline import QwenZImagePipeline
+
+    yy, xx = np.mgrid[:128, :128]
+    base = np.empty((128, 128, 3), dtype=np.uint8)
+    base[:] = (150, 120, 100)
+    base = base + (xx // 8)[:, :, None].astype(np.uint8)
+    texture = np.where((xx + yy) % 2 == 0, 6, -6)[:, :, None]
+    tone = np.array(cast, dtype=np.float32)
+    if spatial_cast:
+        tone = tone + (xx - 64)[:, :, None] * np.array([0.1, -0.1, 0.05])
+    detail = np.rint(base.astype(np.int16) + tone + texture).astype(np.uint8)
+    mask = np.zeros((128, 128), dtype=np.uint8)
+    mask[32:96, 32:96] = 255
+    runtime = QwenZImagePipeline(device="cuda", torch_dtype=None)
+    pipe = MagicMock(return_value=Image.fromarray(detail))
+    monkeypatch.setattr(runtime, "_load_zimage", lambda: pipe)
+    monkeypatch.setattr(runtime, "_detail_size", lambda *_args: (128, 128))
+
+    result = np.asarray(
+        runtime._run_faces(
+            Image.new("RGB", (128, 128), (190, 90, 60)),
+            Image.fromarray(base),
+            [(16, 16, 112, 112)],
+            [mask],
+            strength=0.1,
+            seed=0,
+        )
+    )
+
+    # The interior keeps the generated texture in the global stage's color frame.
+    expected = base.astype(np.int16) + texture
+    assert np.max(np.abs(result[48:80, 48:80].astype(np.int16) - expected[48:80, 48:80])) <= 1
+    assert np.array_equal(result[:20], base[:20])
+    assert np.array_equal(result[:, :20], base[:, :20])
+    pipe.assert_called_once()
+
+
 def test_profile_defaults_to_four_global_steps_and_a_fixed_seed():
     """The step count belongs to the stage, not to a caller-settable profile knob."""
     from remove_ai_watermarks._internal.qwen_zimage_pipeline import GLOBAL_STEPS
@@ -589,42 +631,16 @@ def test_cli_qwen_zimage_keeps_profile_postprocess_default(tmp_image_path, monke
     assert mock_engine.remove_watermark.call_args.kwargs["adaptive_polish"] is True
 
 
-def test_cli_forwards_verified_text_manifest(tmp_image_path, tmp_path, monkeypatch):
+def test_cli_rejects_retired_text_manifest_and_fidelity_anchor_flags(tmp_image_path):
     from remove_ai_watermarks import cli
 
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text("{}", encoding="utf-8")
-    mock_engine = MagicMock()
-    mock_engine.remove_watermark.return_value = tmp_image_path
-    monkeypatch.setattr("remove_ai_watermarks.invisible_engine.is_available", lambda: True)
-    monkeypatch.setattr("remove_ai_watermarks.invisible_engine.InvisibleEngine", MagicMock(return_value=mock_engine))
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["invisible", str(tmp_image_path), "--text-manifest", str(manifest), "--force"],
-    )
-
-    assert result.exit_code == 0, result.output
-    assert mock_engine.remove_watermark.call_args.kwargs["text_manifest"] == manifest
-
-
-def test_cli_reports_verified_text_manifest_errors(tmp_image_path, tmp_path, monkeypatch):
-    from remove_ai_watermarks import cli
-
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text("{}", encoding="utf-8")
-    mock_engine = MagicMock()
-    mock_engine.remove_watermark.side_effect = ValueError("manifest pixels do not match")
-    monkeypatch.setattr("remove_ai_watermarks.invisible_engine.is_available", lambda: True)
-    monkeypatch.setattr("remove_ai_watermarks.invisible_engine.InvisibleEngine", MagicMock(return_value=mock_engine))
-
-    result = CliRunner().invoke(
-        cli.main,
-        ["invisible", str(tmp_image_path), "--text-manifest", str(manifest), "--force"],
-    )
-
-    assert result.exit_code == 1
-    assert "manifest pixels do not match" in result.output
+    for retired in (
+        ["--text-manifest", str(tmp_image_path)],
+        ["--fidelity-anchor"],
+        ["--no-fidelity-anchor"],
+    ):
+        result = CliRunner().invoke(cli.main, ["invisible", str(tmp_image_path), *retired])
+        assert result.exit_code != 0
 
 
 def test_no_face_path_still_runs_verified_text_restoration(monkeypatch):
@@ -638,14 +654,11 @@ def test_no_face_path_still_runs_verified_text_restoration(monkeypatch):
     source = Image.new("RGB", (32, 32), (10, 20, 30))
     donor = Image.new("RGB", (32, 32), (40, 50, 60))
     global_result = Image.new("RGB", (32, 32), (70, 80, 90))
-    anchor = Image.new("RGB", (32, 32), (100, 110, 120))
     restored = Image.new("RGB", (32, 32), (130, 140, 150))
     pipeline._vae_roundtrip = MagicMock(return_value=donor)
     pipeline._run_global = MagicMock(return_value=global_result)
     monkeypatch.setattr(two_stage_pipeline, "detect_faces", lambda _image: [])
-    blend = MagicMock(return_value=anchor)
     restore = MagicMock(return_value=restored)
-    monkeypatch.setattr(text_restoration, "blend_fidelity_anchor", blend)
     monkeypatch.setattr(text_restoration, "restore_verified_text", restore)
     manifest = VerifiedTextManifest(
         "0" * 64,
@@ -657,16 +670,7 @@ def test_no_face_path_still_runs_verified_text_restoration(monkeypatch):
     result = pipeline.run(source, strength=0.1, seed=0, text_manifest=manifest)
 
     assert result is restored
-    # Off by default since 0.27.1 (leak finding, docs/text-protection-research.md):
-    # no whole-frame donor blend; the raw global result feeds restoration.
-    blend.assert_not_called()
     restore.assert_called_once_with(source, global_result, donor, manifest.lines)
-
-    result = pipeline.run(source, strength=0.1, seed=0, text_manifest=manifest, fidelity_anchor=True)
-
-    assert result is restored
-    blend.assert_called_once_with(global_result, donor)
-    restore.assert_called_with(source, anchor, donor, manifest.lines)
 
 
 def test_tiled_verified_text_is_rejected_before_model_work():
@@ -1257,9 +1261,7 @@ def test_watermark_remover_accepts_text_manifest_for_every_diffusers_profile(tmp
 
     assert runtime.run.call_count == 1
     assert runtime.run.call_args.kwargs["text_manifest"] is manifest
-    with pytest.raises(ValueError, match=r"fidelity anchor.*qwen-zimage"):
-        remover.remove_watermark(source, text_manifest=manifest, fidelity_anchor=True)
-    assert runtime.run.call_count == 1
+    assert "fidelity_anchor" not in runtime.run.call_args.kwargs
 
 
 def test_watermark_remover_dispatches_to_chroma_pipeline(monkeypatch):
@@ -1441,3 +1443,199 @@ def test_auto_profile_is_resolved_fresh_for_each_image(tmp_path, monkeypatch):
     remover.remove_watermark(source, tmp_path / "openai.png", vendor="openai")
     assert remover.model_profile == "qwen-zimage"
     assert runtimes[-1].run.call_args.kwargs["strength"] == pytest.approx(QWEN_ZIMAGE_OPENAI_STRENGTH)
+
+
+def test_qwen21_pipeline_is_sibling_of_qwen_pipeline():
+    """Qwen21ZImagePipeline inherits from TwoStageZImagePipeline, never QwenZImagePipeline."""
+    from remove_ai_watermarks._internal.qwen_zimage_pipeline import (
+        Qwen21ZImagePipeline,
+        QwenZImagePipeline,
+    )
+    from remove_ai_watermarks._internal.two_stage_pipeline import TwoStageZImagePipeline
+
+    assert issubclass(Qwen21ZImagePipeline, TwoStageZImagePipeline)
+    assert not issubclass(Qwen21ZImagePipeline, QwenZImagePipeline)
+    assert Qwen21ZImagePipeline.profile_name == "qwen21-zimage"
+
+
+def test_cli_exposes_qwen21_zimage_and_non_commercial_notice():
+    """The CLI lists qwen21-zimage and marks its non-commercial Qwen Research License."""
+    from remove_ai_watermarks import cli
+
+    assert "qwen21-zimage" in cli._PIPELINE_CHOICES
+    assert "NON-COMMERCIAL" in cli._PIPELINE_HELP
+    assert "Qwen Research License" in cli._PIPELINE_HELP
+
+
+def test_remover_dispatches_qwen21_zimage_to_qwen21_pipeline(monkeypatch):
+    """WatermarkRemover builds the guarded Qwen-2.1 pipeline when pipeline is qwen21-zimage."""
+    from remove_ai_watermarks._internal import qwen_alignment_pipeline
+    from remove_ai_watermarks._internal.watermark_remover import WatermarkRemover
+
+    captured: dict[str, Any] = {}
+
+    class _Recorder:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(qwen_alignment_pipeline, "Qwen21FidelityZImagePipeline", _Recorder)
+    remover = WatermarkRemover.__new__(WatermarkRemover)
+    remover.configured_profile = "qwen21-zimage"
+    remover.model_profile = "qwen21-zimage"
+    remover.device = "cuda"
+    remover.torch_dtype = "bf16"
+    remover.hf_token = "tok"
+    remover._progress_callback = None
+    remover.controlnet_conditioning_scale = 0.9
+    remover.cpu_offload = True
+    remover._qwen_zimage_pipeline = None
+    remover._text_region_selector = None
+    remover._fidelity_enabled = True
+
+    remover._load_qwen_zimage_pipeline()
+
+    assert captured["device"] == "cuda"
+    assert captured["torch_dtype"] == "bf16"
+    assert captured["hf_token"] == "tok"
+    assert captured["controlnet_conditioning_scale"] == pytest.approx(0.9)
+    assert captured["keep_face_models_on_device"] is False
+    assert captured["keep_global_models_on_device"] is False
+
+
+def test_qwen21_global_pass_and_vae_roundtrip_crop_padded_frame_back_to_source_size(monkeypatch):
+    """Qwen21ZImagePipeline pads to 32 (global) and 16 (VAE round-trip) and crops back."""
+    torch = pytest.importorskip("torch")
+    from remove_ai_watermarks._internal.qwen_zimage_pipeline import GLOBAL_STEPS, Qwen21ZImagePipeline
+
+    pipeline = Qwen21ZImagePipeline(device="cpu", torch_dtype=torch.float32)
+
+    class _FakeScheduler:
+        def __init__(self) -> None:
+            self.timesteps = [torch.tensor(500.0), torch.tensor(250.0)]
+            self.set_kwargs: dict[str, Any] = {}
+            self.steps_called = 0
+
+        def set_timesteps(self, **kwargs: Any) -> None:
+            self.set_kwargs = kwargs
+
+        def add_noise(self, latents: Any, noise: Any, _t0: Any) -> Any:
+            return latents + noise
+
+        def step(self, noise_pred: Any, _t: Any, latents: Any) -> Any:
+            self.steps_called += 1
+            return latents - noise_pred
+
+    class _FakeVae:
+        def __init__(self) -> None:
+            self.encoded_shapes: list[tuple[int, int]] = []
+
+        def encode(self, tensor: Any) -> Any:
+            self.encoded_shapes.append((int(tensor.shape[-1]), int(tensor.shape[-2])))
+            return torch.zeros((1, 4, 4, 4), dtype=torch.float32)
+
+        def decode(self, latents: Any) -> Any:
+            return latents
+
+    class _FakePipe:
+        def __init__(self) -> None:
+            self.vae = _FakeVae()
+            self.dit = object()
+            self.controlnet = object()
+            self.text_encoder = object()
+            self.scheduler = _FakeScheduler()
+            self.loaded_devices: list[list[str]] = []
+            self.last_image_size: tuple[int, int] = (0, 0)
+
+        def load_models_to_device(self, names: list[str]) -> None:
+            self.loaded_devices.append(list(names))
+
+        def preprocess_image(self, img: Image.Image) -> Any:
+            self.last_image_size = img.size
+            return torch.zeros((1, 4, img.height, img.width), dtype=torch.float32)
+
+        def generate_noise(self, shape: Any, **_kwargs: Any) -> Any:
+            return torch.ones(shape, dtype=torch.float32)
+
+        def vae_output_to_image(self, _decoded: Any) -> Image.Image:
+            return Image.new("RGBA", self.last_image_size, (10, 20, 30, 255))
+
+    fake_pipe = _FakePipe()
+    prompt_unit = MagicMock()
+    prompt_unit.process.return_value = {
+        "prompt_embeds": "pe",
+        "prompt_embeds_mask": "pem",
+        "edit_image_pad_mask": "eipm",
+    }
+    control_unit = MagicMock()
+    control_unit.process.return_value = {
+        "control_context": "ctx",
+        "control_scale": 1.0,
+    }
+    model_calls: list[dict[str, Any]] = []
+
+    def _fake_model_fn(**kwargs: Any) -> Any:
+        model_calls.append(kwargs)
+        return torch.zeros((1, 4, 4, 4), dtype=torch.float32)
+
+    monkeypatch.setattr(
+        pipeline,
+        "_load_global",
+        lambda: (fake_pipe, lambda **kw: kw, prompt_unit, control_unit, _fake_model_fn),
+    )
+
+    source = Image.new("RGB", (50, 38), (100, 120, 140))
+    out_global = pipeline._run_global(source, 0.20, seed=7)
+    assert out_global.size == (50, 38)
+    assert out_global.mode == "RGB"
+    # 50x38 pads to 64x64 on a 32px grid.
+    assert fake_pipe.vae.encoded_shapes[0] == (64, 64)
+    assert fake_pipe.scheduler.set_kwargs["num_inference_steps"] == GLOBAL_STEPS
+    assert fake_pipe.scheduler.set_kwargs["denoising_strength"] == pytest.approx(0.20)
+    assert len(model_calls) == 2
+    assert model_calls[0]["prompt_embeds"] == "pe"
+    assert model_calls[0]["control_context"] == "ctx"
+
+    out_rt = pipeline._vae_roundtrip(source)
+    assert out_rt.size == (50, 38)
+    assert out_rt.mode == "RGB"
+    # 50x38 pads to 64x48 on a 16px grid.
+    assert fake_pipe.vae.encoded_shapes[1] == (64, 48)
+
+
+@pytest.mark.parametrize(
+    ("keep_resident", "expected_offload_device"),
+    [
+        (True, "cuda"),
+        (False, "cpu"),
+    ],
+)
+def test_qwen21_vram_config_preserves_bfloat16_to_prevent_texture_fix_vae_underflow(
+    keep_resident: bool,
+    expected_offload_device: str,
+):
+    """Qwen-Image-2.1 must stay in bfloat16 rather than unscaled float8_e4m3fn.
+
+    ``madebyollin/texture-fix-vae-for-qwen-image-2.1`` rescales its decoder weights by
+    ``1 / 512`` (``2^-9``) to prevent fp16 activation overflow. DiffSynth's ``DiskMap``
+    casts every parameter to ``offload_dtype`` on load; if ``offload_dtype`` is
+    ``torch.float8_e4m3fn``, those ``1 / 512``-scaled decoder weights underflow below
+    the minimum ``e4m3fn`` subnormal and decode every image to a flat mid-gray plane.
+    """
+    torch = pytest.importorskip("torch")
+    from remove_ai_watermarks._internal.qwen_zimage_pipeline import Qwen21ZImagePipeline
+
+    pipeline = Qwen21ZImagePipeline(
+        device="cuda",
+        torch_dtype=torch.bfloat16,
+        keep_global_models_on_device=keep_resident,
+    )
+    config = pipeline._qwen_vram_config()
+
+    assert config["offload_dtype"] == torch.bfloat16
+    assert config["onload_dtype"] == torch.bfloat16
+    assert config["preparing_dtype"] == torch.bfloat16
+    assert config["computation_dtype"] == torch.bfloat16
+    assert config["offload_device"] == expected_offload_device
+    assert config["onload_device"] == expected_offload_device
+    assert config["preparing_device"] == "cuda"
+    assert config["computation_device"] == "cuda"

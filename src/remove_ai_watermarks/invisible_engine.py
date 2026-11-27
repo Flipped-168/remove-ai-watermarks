@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from numpy.typing import NDArray
+    from PIL import Image
 
 # Suppress verbose deprecation warnings from diffusers/transformers/huggingface_hub
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -157,14 +158,17 @@ class InvisibleEngine:
             device: Device for inference. All profiles are CUDA-only, so the
                 usable values are "cuda" and None/"auto" (which detects it);
                 anything else raises rather than falling back.
-            pipeline: Pipeline profile, one of "qwen-zimage" (DEFAULT;
-                Qwen-Image-2512 Lightning + Canny, then SAM-masked Z-Image face repair)
-                or "sdxl-zimage" (the same recipe and the same face stage on an SDXL
-                global pass, vendor-adaptive strength because an SDXL global stage
-                needs more of it) or "chroma-zimage" (the same face stage on an
-                Apache-2.0 Chroma1 global pass with its own flat vendor floors;
-                see docs/chroma1-engine-research.md). ALL ARE CUDA-ONLY -- there is
-                no CPU or MPS path for invisible-watermark removal.
+            pipeline: Pipeline profile, one of "qwen-zimage" (DEFAULT, Apache-2.0;
+                Qwen-Image-2512 Lightning + Canny, then SAM-masked Z-Image face repair),
+                "qwen21-zimage" (NON-COMMERCIAL / PERSONAL & RESEARCH USE ONLY under
+                the Qwen Research License; Qwen-Image-2.1 + texture-fix VAE + Canny,
+                then the same Z-Image face stage, with bounded geometry and local
+                quality acceptance enabled by default), "sdxl-zimage" (the same recipe and
+                the same face stage on an SDXL global pass, vendor-adaptive strength
+                because an SDXL global stage needs more of it) or "chroma-zimage" (the
+                same face stage on an Apache-2.0 Chroma1 global pass with its own flat
+                vendor floors; see docs/chroma1-engine-research.md). ALL ARE CUDA-ONLY
+                -- there is no CPU or MPS path for invisible-watermark removal.
             hf_token: Hugging Face API token.
             progress_callback: Optional callback for progress messages.
             controlnet_conditioning_scale: Canny ControlNet structure-preservation
@@ -172,8 +176,8 @@ class InvisibleEngine:
             cpu_offload: Offload model components to CPU between CUDA calls instead
                 of keeping the whole pipeline in VRAM, at the cost of speed. Forces
                 the face stack to offload instead of using automatic residency, on
-                every profile; reaches the global stack of qwen-zimage and
-                sdxl-zimage, not chroma-zimage.
+                every profile; reaches the global stack of qwen-zimage,
+                qwen21-zimage, and sdxl-zimage, not chroma-zimage.
                 CUDA only.
         """
 
@@ -198,6 +202,20 @@ class InvisibleEngine:
         """
         self._remover.preload(global_only=global_only)
 
+    def set_text_region_selector(self, selector: Callable[[Image.Image], Any] | None) -> None:
+        """Supply independently qualified text geometry for the Qwen-2.1 profile.
+
+        The selector receives an owned RGB image and returns source-coordinate
+        rectangles. It must exclude non-text and visible provider marks. This is
+        neither a reviewed text manifest nor a watermark verification callback.
+        Pass None to disable text reconstruction while retaining alignment.
+        """
+        self._remover.set_text_region_selector(selector)
+
+    def set_fidelity_enabled(self, enabled: bool) -> None:
+        """Switch Qwen-2.1 to its shared baseline without loading another stack."""
+        self._remover.set_fidelity_enabled(enabled)
+
     def remove_watermark(
         self,
         image_path: Path,
@@ -213,7 +231,6 @@ class InvisibleEngine:
         tile_size: int = 1024,
         tile_overlap: int = 128,
         text_manifest: Path | None = None,
-        fidelity_anchor: bool = False,
     ) -> Path:
         """Remove invisible watermark from an image.
 
@@ -251,18 +268,10 @@ class InvisibleEngine:
             tile_overlap: Overlap between adjacent tiles in px (default 128).
             text_manifest: Operator-verified text lines bound to the decoded source
                 pixels. Enables the experimental profile-VAE ``vae-glyphs`` post-pass.
-                Requires the ``text-restoration`` extra and either ``qwen-zimage``
-                or ``chroma-zimage``. Incompatible with downscaling, humanize,
-                unsharp, and adaptive polish. Tiling is rejected because that
-                combination has no provider-oracle calibration.
-            fidelity_anchor: Blend 15% of the Qwen-VAE donor across the whole frame
-                before glyph restoration. OFF by default since 0.27.1: that global
-                blend was measured to return detector-visible OpenAI SynthID on
-                poster-scale manifests (detected x6 with the anchor vs clean x6
-                without it, base clean; official Content Provenance API,
-                2026-08-19 - docs/text-protection-research.md). ``True`` reproduces
-                the 0.27.0 research behavior. Requires ``text_manifest`` and the
-                ``qwen-zimage`` profile.
+                Requires the ``text-restoration`` extra and a supported profile.
+                Incompatible with downscaling, humanize, unsharp, and adaptive polish.
+                Tiling is rejected because that combination has no provider-oracle
+                calibration.
 
         Returns:
             Path to the cleaned image.
@@ -280,15 +289,13 @@ class InvisibleEngine:
             else resolve_adaptive_polish(adaptive_polish, effective_profile)
         )
 
-        if fidelity_anchor and text_manifest is None:
-            raise ValueError("fidelity_anchor requires a text manifest")
         if text_manifest is not None:
             if tile:
-                raise ValueError("--text-manifest is not calibrated with --tile")
+                raise ValueError("text_manifest is not calibrated with tile=True")
             if max_resolution != 0:
-                raise ValueError("--text-manifest requires --max-resolution 0")
+                raise ValueError("text_manifest requires max_resolution=0")
             if humanize > 0.0 or unsharp > 0.0 or adaptive_polish:
-                raise ValueError("--text-manifest requires humanize=0, unsharp=0, and adaptive polish disabled")
+                raise ValueError("text_manifest requires humanize=0, unsharp=0, and adaptive polish disabled")
             from remove_ai_watermarks import region_eraser
 
             if not region_eraser.lama_available():
@@ -364,7 +371,6 @@ class InvisibleEngine:
                 tile_size=tile_size,
                 tile_overlap=tile_overlap,
                 text_manifest=verified_text,
-                fidelity_anchor=fidelity_anchor,
             )
 
             # Post-processing chain: decode the diffusion output ONCE, apply the

@@ -11,36 +11,32 @@ the remaining layers need their own check.
 
 | Path | Removes | May remain | How to check what remains |
 | --- | --- | --- | --- |
-| `metadata --remove`, `video metadata --remove` | Supported AI metadata: C2PA manifests, TC260 labels, IPTC AI fields, app-export JSON, generation parameters | Every pixel and audio watermark (SynthID, Meta Content Seal, InvisMark, TrustMark, DWT-DCT). A C2PA soft binding can still lead a resolver to a manifest stored remotely. Strings inside encoded video streams, such as H.264 SEI messages, stay too, except Kling's SEI tag, which `video metadata --remove` blanks | `identify` re-reads the metadata. Only the provider's verifier can confirm a pixel watermark. The pixels are not regenerated, so an AI-image classifier scores the output the same as the input |
-| `visible`, `erase`, `video visible` | The selected label region, refilled. AI metadata too, unless `--keep-metadata` is given | Any invisible watermark across the rest of the frame. The fill can leave a visible patch on structured backgrounds | Look at the output. Use `identify` for metadata and the provider's verifier for invisible marks |
+| `metadata --remove`, `video metadata --remove` | Supported AI metadata: C2PA manifests, TC260 labels, IPTC AI fields, app-export JSON, generation parameters, plus in-place H.264/HEVC AI SEI (`kling-ai`, C2PA, TC260 `AIGC`) and AV1 `OBU_METADATA` (`ai_obu`) scrubbing | Every pixel and audio watermark (SynthID, Meta Content Seal, InvisMark, TrustMark, DWT-DCT). A C2PA soft binding can still lead a resolver to a manifest stored remotely. Unrecognized proprietary bitstream payloads stay untouched | `identify` re-reads the metadata. Only the provider's verifier can confirm a pixel watermark. The pixels are not regenerated, so an AI-image classifier scores the output the same as the input |
+| `visible`, `erase`, `video visible`, `video erase` | The selected label region, refilled. AI metadata too, unless `--keep-metadata` is given | Any invisible watermark across the rest of the frame. The fill can leave a visible patch on structured backgrounds | Look at the output. Use `identify` for metadata and the provider's verifier for invisible marks |
 | `invisible`, `all`, `video invisible` | Regenerates pixels to disrupt invisible watermarks. `all` also removes visible marks and metadata | No local decoder confirms that SynthID is gone from a given file, and the outcome depends on content and seed. `video invisible` copies the audio track unchanged, so an audio watermark survives | The provider's verifier, such as Google's SynthID Detector or OpenAI's provenance check. A pass there says nothing about AI-image classifiers |
-| `identify`, `video identify` | Nothing | Not applicable | `unknown` means no supported local signal was found. It is not a clean verdict |
+| `text metadata --remove`, `text all` | C2PA 2.3/2.4 text/HTML wrappers (`C2PATXT\0`, ASCII armor, HTML `<head>` C2PA), `VSRMark` (`VSR1`), Unicode Tags, and zero-width steganography | Token-level statistical LLM watermarks (Google `SynthID-Text`, Anthropic Claude Fable 5.1/5.2 and Mythos 5.1/5.2, OpenAI GPT-6 Astra `textGrain`, KGW, Unigram) live in token choices, not hidden characters | `text identify` re-reads character wrappers; `text invisible` or `text all --invisible` regenerates unlocked prose spans while locking code, math, and URLs |
+| `identify`, `video identify`, `text identify` | Nothing | Not applicable | `unknown` means no supported local signal was found (`video identify --audio` checks compatible public audio decoders only, not proprietary SynthID audio). A declared video watermark algorithm may remain in `invisible_watermark_hints`; this is not a clean verdict |
 
 AI-image classifiers are a separate question from provenance. They score how
 the pixels look rather than read a mark, and none of these paths targets them.
 
 ## Pixel classification
 
-`classify` / `classify_pixels` is AI versus camera, not a universal AI detector.
-UI screenshots and digital art are out of contract. Receipt photographs are
-abstained by the 2026-09-02 receipt gate on DEFINITELY: they report `unknown`
-with `detector=definitely` instead of a false `ai` (field measurements:
-19/59 false verdicts before, 2/59 after; CORD 89/99 before, 0/99 after; the
-gate abstains on 7/1,847 ai_test images). A photorealistic AI receipt can
-still score as `human`. POSSIBLY is reported as `unknown`. Provider
-attribution runs only after DEFINITELY and can abstain when 124-d extraction
-refuses the file. Microsoft is not a pixel class.
-
-The command is never started by `identify`. A no-signal provenance result stays
-unknown. This is not a clean verdict and it does not run cleanup. Full guide:
-[photo pixel classification](photo-classify.md).
-
-`classify_source` is a different, lightweight 10-provider source-export and
-model-version classifier. It is useful only while the pixels still resemble an
-original export. Its provider label is not evidence that SynthID is present,
-and `unknown` is not evidence that SynthID is absent (`watermark_truth="unknown"`).
-It is also never started by `identify`. Full guide:
-[source-pipeline classification](source-classify.md).
+`classify_source` / `classify-source` is an abstaining 10-provider source-export,
+model-version, and calibrated binary synthetic-image classifier (`openai`,
+`google`, `bytedance`, `flux`, `stable_diffusion`, `meta`, `midjourney`,
+`ideogram`, `firefly`, `xai`), not a provenance verifier or SynthID detector.
+Exact provider attribution fires only while the pixels still carry a supported
+export or social-recompressed signature; foreign square-resize/container
+transcoding, generators outside those 10 families, and images smaller than
+`256x256` leave `label` as `unknown`, while `synthetic_detected` and
+`synthetic_probability` still evaluate binary synthetic detection on valid
+images (`>= 256x256`). Microsoft is not a pixel class (Bing DALL-E exports score as `openai`
+and Designer Imagen exports score as `google`). Its provider label is not
+evidence that SynthID is present, and `unknown` is not evidence that SynthID is
+absent (`watermark_truth="unknown"`). The command is never started by
+`identify`, does not alter provenance verdicts, and does not run cleanup. Full
+guide: [source-pipeline classification](source-classify.md).
 
 ## Visible removal
 
@@ -94,24 +90,25 @@ Known examples:
   bottom-right template also remains specific to its measured glyph layout,
   although it now handles marks tinted by saturated backgrounds.
 - Samsung detection is calibrated for the Italian
-  `Contenuti generati dall'AI` text variant.
+  `Contenuti generati dall'AI` and Korean `AI로 생성한 콘텐츠` text variants.
 - The Jimeng top-left pill has a weak visual detector and is intentionally
   subject to additional product and background checks.
 - The compact LiblibAI top-left pill is generic on its own. Automatic removal
   requires LiblibAI metadata or the bottom-center wordmark and a flat footprint;
   `--sensitivity strict` leaves this corroboration-only component untouched.
 - Kling AI support covers the calibrated variants rather than every Kling AI label.
-- Dreamina's boxed `AI` badge (top-left, images and video) is deliberately not
+- Dreamina's boxed `AI` badge (top-left) is registered only for video
+  (`dreamina` in `video visible`); the image badge is deliberately not
   registered; see the EU disclosure-icon boundary in
   [legal-and-safety.md](legal-and-safety.md) and the decision in
   [research-sweep-2026-09.md](research-sweep-2026-09.md#decisions).
 - The Gemini sparkle detector scores up to 0.67 on non-Gemini images (whiteboard
   photos, UI screenshots, digital art, wood grain), while real Gemini sparkles
-  start near 0.55. `identify` drops a sparkle when trusted provenance names
+  start near 0.55. Both `identify` and the file-backed visible removal paths
+  (`visible`, `all`, `batch`) drop a sparkle when trusted provenance names
   another AI vendor, for example a valid non-Google C2PA claim or a registered
-  TC260 producer, and says so in a caveat. The visible removal path does not
-  read that provenance, so it can still fill a sparkle-shaped patch on such an
-  image; without provenance the false positive stays in both paths.
+  TC260 producer (and `identify` records a caveat). Without trusted provenance
+  or on bare array inputs, the false positive stays in both paths.
 
 Use `erase --region` when you can see and select an unsupported or missed mark.
 
@@ -141,6 +138,13 @@ signal, and has no external detector that recognizes the positive control. The
 supported claim is therefore local payload invalidation, not certified removal by
 Microsoft.
 
+Adobe TrustMark also has a direct neural removal path in
+`trustmark_detector.remove_trustmark` (`trustmark` extra) using the upstream
+variant-matched removal network (`P`, `Q`, or `C`). It writes atomically only
+after the re-encoded output no longer passes the durable re-encode gate for that
+variant. Like the local Paint path, it is an explicit library helper rather than
+the default `invisible` diffusion pipeline.
+
 Text, tables, and UI screenshots are the worst case for a forced scrub: the
 model redraws glyphs as plausible-but-wrong shapes. Do not run the invisible
 stage on such content unless a locally-detectable invisible signal exists.
@@ -154,13 +158,15 @@ as SynthID lives in the pixels everywhere, including inside the glyphs, so
 frozen text regions would keep the watermark
 ([text protection research](text-protection-research.md)).
 
-`qwen-zimage` is the default profile. `sdxl-zimage` and `chroma-zimage` keep
-the same face stage and swap the global model. `auto` picks sdxl-zimage for
-Google provenance, chroma-zimage for Microsoft, and qwen-zimage otherwise.
+`qwen-zimage` is the default profile (Apache-2.0). `qwen21-zimage`, `sdxl-zimage`,
+and `chroma-zimage` keep the same face stage and swap the global model (`qwen21-zimage`
+uses `Qwen/Qwen-Image-2.1` under the non-commercial Qwen Research License, for research
+and personal use only). `auto` picks sdxl-zimage for Google provenance, chroma-zimage
+for Microsoft, and qwen-zimage otherwise, keeping `auto` commercial-safe.
 All are CUDA only.
-Qwen and SDXL condition the global stage on a canny edge map, which preserves
-structure but not identity or exact texture. Chroma1 is a plain strength pass
-without Canny.
+Qwen-Image-2512, Qwen-Image-2.1, and SDXL condition the global stage on a canny edge
+map, which preserves structure but not identity or exact texture. Chroma1 is a plain
+strength pass without Canny.
 There is no blanket fidelity ordering across providers or content types. At the
 current Google operating points, however, the 2026-09-15 three-carrier replication
 favored `sdxl-zimage` in whole-image metrics, localized face-crop LPIPS, and seven
@@ -193,11 +199,24 @@ fresh-font and silhouette variants visibly changed typography. The higher-fideli
 and line geometry. It builds its donor internally but still requires an independently
 clean global anchor. Automatic OCR and line-box proposals are not reliable enough to
 remove those requirements, and exact oracle results do not establish a general mask,
-seed, runtime, or provider operating range. Qwen-Image-2.0 is hosted-only. Qwen-Image-2.1
-(issue #111) has open weights, but its Diffusers pipeline uses `image=` only as
-reference conditioning and starts the target latents from noise, with no `strength`
-or latent noise-mask input. Its Qwen Research License also limits the weights to
-non-commercial research and evaluation, so it is not a supported-profile candidate.
+seed, runtime, or provider operating range. Qwen-Image-2.0 is hosted-only. Qwen-Image-2.1 (issue #111) has open weights and
+is available as the opt-in `--pipeline qwen21-zimage` profile:
+although its Diffusers wrapper exposes `image=` only as reference conditioning from
+pure noise, DiffSynth's `QwenImagePipeline` supports partial-noise img2img with
+`alibaba-pai/Qwen-Image-2.1-Fun-Controlnet-Union` Canny as well as two-phase
+`edit_image` reference switching, and `madebyollin/texture-fix-vae-for-qwen-image-2.1`
+reduces its 64-channel 16x RGBA VAE's face and text distortion. On the seven tracked
+evaluation carriers, unfused four-step Canny cleared the zero-face OpenAI SynthID
+posters at `0.10` with better poster OCR and PSNR than `qwen-zimage`, while pairing it
+with the shared `Z-Image-Turbo` face stage in `qwen21-zimage` recovered face identity
+(`0.874` ArcFace cosine, `0.043` face LPIPS, `0.175` whole-image LPIPS on the 18-face
+Google portrait grid at `0.35`, and `0.863` cosine on the 9-face OpenAI portrait grid)
+and cleared the 9-face OpenAI composite at `0.20` (`QWEN21_ZIMAGE_OPENAI_STRENGTH = 0.20`).
+Because `Qwen/Qwen-Image-2.1` is released under the non-commercial Qwen Research
+License (`Qwen-Image-2512` and `Z-Image-Turbo` are Apache-2.0), `qwen21-zimage` is
+restricted to non-commercial research, evaluation, and personal use and is never
+selected by `--pipeline auto`
+([engine research](chroma1-engine-research.md#qwen-image-21-as-a-global-stage-2026-10-29)).
 Exact experiments, controls, and pass rates are kept in
 [`text-protection-research.md`](text-protection-research.md) and the
 [`fidelity` evaluation record](../data/evaluations/fidelity/README.md).
@@ -260,7 +279,55 @@ measured 25.39 dB paired PSNR and a 1.058 motion-compensated temporal-residual
 ratio. This is one carrier, not a universal guarantee; hashes and exact verdicts
 are tracked in `data/evaluations/video-synthid-oracle.csv`.
 
-### The invisible video path does not touch the audio track
+### Native music provenance is not a compatible waveform decoder
+
+Native Suno/Studio creation comments are unsigned metadata declarations.
+C2PA credentials can additionally contain a fingerprint algorithm, but neither
+signal supplies a compatible waveform-watermark receiver. The
+[Suno Credentials service](https://suno.com/suno-credentials) checks C2PA;
+a negative there does not certify watermark removal. Metadata-only cleaning
+can preserve every decoded audio sample while removing these declarations.
+
+The public Perth v1 model has cross-reacted with synthetic musical negatives
+that never had a watermark embedded. Its response on music does not identify
+Suno's proprietary technology. Quiet sampled windows from AudioSeal, WavMark,
+or SilentCipher do not certify an entire song or an unsupported provider.
+
+### Standalone `video invisible` copies the audio track unchanged
+
+The `audio identify`, `audio metadata`, `audio invisible`, `audio all`, and `audio batch` commands provide named
+public AudioSeal/WavMark/Perth v1/SilentCipher-44k checks (`--scheme auto` scans installed decoders) and spectral, neural-codec (with Mid/Side stereo EnCodec, and 44.1 kHz DAC and SNAC both defaulting `preserve_hf_hz=14000.0` on `>= 44.1 kHz` tracks; `auto` selects DAC when pre-strip metadata identifies ElevenLabs or Google SynthID),
+or combined processing
+into `.wav`, `.flac`, `.mp3`, `.m4a`, `.ogg`, `.oga`, `.opus`, `.aac`, or `.mka`, while `video audio` (all watermarked tracks by default, or repeatable `--stream N`) and `video all --audio-invisible` clean compatible audio tracks inside video containers.
+They write standalone `.wav`, `.flac`, `.mp3`, `.m4a`, `.ogg`, `.oga`, `.opus`, `.aac`, or `.mka` outputs. They do not change standalone `video invisible`
+described below. The fixed spectral profile changes audible content and fails
+on the calibrated tone-stack carrier. Verification is limited to the pinned
+compatible decoders, and bounded whole-clip checks can remain unverified.
+WavMark also checks the published OpenVoice default message at fixed native
+offsets; custom messages and shifted/resampled framing remain outside that
+receiver. Its signature correlation does not identify a provider.
+`silentcipher` uses only the pinned 44.1 kHz model, including for 16 kHz input.
+Missing requested decoders cannot become negative results. A negative public
+model check does not certify a production provider or complete payload erasure.
+See [audio coverage](audio-video-removal.md) before interpreting a result.
+
+The `seedance` (alias `seedance-experimental`) video profile is available through the common invisible/all/batch pipeline and the standalone
+`remove_video_seedance` API. It accepts SDR 8-bit and 10-bit HEVC/HDR (`yuv420p10le`, `BT.709`/`BT.2020`, `PQ`/`HLG`) in `.mp4`, `.mov`, `.m4v`, `.mkv`, `.webm`, `.avi`, or `.flv` with even dimensions and preserves
+the native bit depth, color tags, frame clock, and geometry. Its two encoding modes reproduce the label-free `forest` and held-out `bottle`
+experiments in [the study](seedance-video-study.md), where CapCut detected
+matched controls and did not detect processed outputs (whereas Dreamina and
+BytePlus enterprise API exports cleared after C2PA metadata stripping alone).
+This result is scene-dependent, and
+there is no runtime CapCut detector or external upload. Visible labels must
+be handled before this pixel stage. Temporary guide/master videos need disk
+space, although pixel processing uses bounded batches. Both `all` and `video all`/`video invisible` default to `--profile auto` (`profile="auto"`), routing ByteDance/Seedance clips automatically. The `wan21-synthid` and `wan21-seedance` (legacy aliases `wan21-synthid-experimental`, `wan21-seedance-experimental`) 3D diffusion
+profiles (`remove_video_wan`) require an Ampere-or-newer BF16 NVIDIA
+CUDA GPU, or an explicit `device="mps"` on Apple Silicon that automatic profile
+selection never chooses, and accept SDR 8-bit or 10-bit HDR (`yuv420p10le`/`yuv422p10le`/`yuv444p10le`, `BT.2020`, `PQ`/`HLG`) across all 7 containers (`.mp4`, `.mov`, `.m4v`, `.mkv`, `.webm`, `.avi`, `.flv`), using 1080p-guided high-frequency texture restoration above `1920x1080`. They stream clips longer than `193` frames across `4k+1`
+3D causal windows (`chunk_frames=193`, `overlap_frames=17`) with raised-cosine
+temporal crossfades directly to the encoder, have oracle evidence from an NVIDIA
+H100 at `1280x720`, and likewise perform no runtime detector
+verification.
 
 `remove_video_invisible` regenerates the video stream and copies the source audio
 verbatim: the extracted audio bitstream of input and output has an identical
@@ -270,10 +337,14 @@ an untouched generated audio track. Google's verifier scores audio and visual
 tracks separately, and a track this path never modifies is a track it cannot have
 cleaned.
 
-Whether a given carrier's audio actually holds a mark the verifier reads has not
-been established -- that needs a provider verdict, which has not been obtained.
-Treat a clean local report on a clip with generated audio as unproven, not as a
-guarantee, and check the audio separately when it matters. The question is no
+A frozen check of an extracted Veo audio carrier received positive SynthID
+responses in all four configured Gemini slots. Its PCM16 control also remained
+positive. The fixed combined-processing candidate remained positive in both
+slots with complete, explicit control results. The other slots and SynthID
+Detector returned incomplete or service-error evidence, preserved separately.
+This establishes one native carrier, not a verdict for every generated track.
+Treat a clean local report on a clip with generated audio as unproven, and check
+the audio separately when it matters. The question is no
 longer Google-only: since 2026 OpenAI (ChatGPT and API audio) and ElevenLabs
 also embed SynthID in generated audio, and Microsoft lists provenance for its
 Azure speech and GPT audio models, so voice-over or music from those services
@@ -329,6 +400,25 @@ rounding up. Google's source-fresh candidate cleared three independent CJK carri
 types after the original content matrix found CJK and Cyrillic to be the limiting
 strata. The small corpora make these operating points, not universal thresholds.
 
+With fidelity disabled, `qwen21-zimage` uses the same resolution-adaptive unknown curve and Google (`0.35`),
+Microsoft (`0.15`), and Meta (`0.10`) cohorts as `qwen-zimage`, but sets OpenAI to
+`0.20` (`QWEN21_ZIMAGE_OPENAI_STRENGTH = 0.20`): because `Qwen-Image-2.1` +
+`texture-fix-vae` preserves ~3.9 dB higher background fidelity than `Qwen-Image-2512`
+at `0.15625`, the nine-face OpenAI carrier (`10_31_08 AM`, 46.2% face box coverage)
+remained detected after source-cropped `Z-Image` face compositing at `0.15625` and
+cleared at `0.20`.
+
+By default, `qwen21-zimage` adds bounded geometry and optional caller-qualified
+flat-text contours to Qwen-2.1. It uses
+`QWEN21_FIDELITY_GOOGLE_STRENGTH` for Google and otherwise retains the Qwen-2.1
+strength policy. Unsupported paths retain the legacy recipe and operating point.
+The source-error and LPIPS guards measure fidelity, not semantic text accuracy
+or watermark absence. Source-derived geometry can still carry a provider signal;
+an oracle verdict belongs only to the exact submitted artifact and surface.
+One Google Cyrillic-sign output remained indeterminate in the Gemini Web checks;
+that outcome is not watermark clearance.
+See [the profile contract](cli.md#fidelity-profile).
+
 `sdxl-zimage` reads it from the C2PA issuer, on a flat ladder:
 
 - OpenAI: `0.15`;
@@ -357,7 +447,7 @@ established for that stage.
 - Meta Content Seal: `0.17` (above qwen's `0.1`);
 - unknown: `0.50`, following the strictest measured cohort.
 
-An explicit `--strength` overrides all three. The defaults are operating points,
+An explicit `--strength` overrides all named models. The defaults are operating points,
 not universal guarantees. Near a removal threshold, different content or a
 different random seed may change the verifier result, which is why the profiles
 are certified at a fixed seed. The live resolver is
@@ -368,6 +458,7 @@ are certified at a fixed seed. The live resolver is
 | Pipeline | Main limit |
 | --- | --- |
 | `qwen-zimage` | CUDA only, large model stack, and limited broad certification across seeds and content. |
+| `qwen21-zimage` | CUDA only, non-commercial Qwen Research License (research and personal use only; not for commercial use), and an OpenAI floor of `0.20` on multi-face composites. |
 | `sdxl-zimage` | CUDA only. Its strength ladder is flat per vendor, not a resolution curve, because flat values are what was measured. |
 | `chroma-zimage` | CUDA only. Higher Google and Meta floors than qwen; no safe content-adaptive Google arm exists yet. |
 | `auto` | CUDA only. Routes Google to sdxl-zimage, Microsoft to chroma-zimage, and everything else to qwen-zimage. |
@@ -407,8 +498,9 @@ memory use but introduces a downscale and upscale round trip.
 
 `--tile` preserves the input dimensions while running the diffusion stage in
 overlapping tiles. It avoids the explicit downscale, but it is not pixel
-lossless: each tile is independently regenerated. With `qwen-zimage`, only the
-global Qwen stage is tiled; the face stage runs after tile blending.
+lossless: each tile is independently regenerated. With `qwen-zimage` and
+`qwen21-zimage`, only the global Qwen stage is tiled; the face stage runs after
+tile blending.
 
 ### CPU offload trades speed for VRAM
 
@@ -416,8 +508,8 @@ global Qwen stage is tiled; the face stage runs after tile blending.
 every profile, streaming weights instead of pinning them. It reduces CUDA memory
 pressure at the cost of speed.
 
-It reaches the global stack of `qwen-zimage` and `sdxl-zimage`. That stack is
-each profile's own, and `chroma-zimage` loads its stack with a plain `.to(device)`.
+It reaches the global stack of `qwen-zimage`, `qwen21-zimage`, and `sdxl-zimage`.
+That stack is each profile's own, and `chroma-zimage` loads its stack with a plain `.to(device)`.
 On a card below the face-stage residency floor, where the face stack was already
 offloading, the flag changes nothing at all for that profile: the run behaves as
 if it were absent. The library says so on the way past, as a warning ahead of the
@@ -472,9 +564,14 @@ and Wan 2.2 downloads carry no signal at all (2026-09-24).
 GIF metadata removal walks the file's blocks and drops comment and application
 extensions (XMP, C2PA) while copying every frame, palette and LZW stream
 verbatim; the looping extension and, with standard metadata kept, the ICC
-profile survive. TIFF and DNG are refused with an error: the generic re-save
-used to write PNG bytes under the original name and drop pages, depth and raw
-data, and no lossless TIFF tag editor is implemented yet.
+profile survive. Classic 32-bit TIFF and DNG containers (both little-endian
+`II*\x00` and big-endian `MM\x00*`) use an in-place lossless IFD editor that
+prunes AI provenance tags (XMP, IPTC, Photoshop blocks, AI Software/Description,
+Exif UserComment) across all pages, `SubIFDs`, and `ExifIFD` without shifting
+any pixel strip, tile, or RAW offset; multi-page chains, bit depth, RAW CFA
+data, and non-AI camera EXIF/ICC profiles survive verbatim. BigTIFF
+(`II+\x00`/`MM\x00+`) and corrupt/unwalkable TIFF files are refused with an
+error.
 
 ### JPEG XL is metadata only
 
@@ -497,8 +594,10 @@ orientation is exposed by this plugin neither through `getexif()` nor
 ### Some metadata removal requires ffmpeg
 
 WebM, Matroska, MP3, WAV, FLAC, OGG, Opus, and AAC container metadata is stripped
-through ffmpeg with stream copying. The operation fails if ffmpeg is absent or
-cannot parse the input.
+through FFmpeg with stream copying. The `video` extra supplies FFmpeg and
+ffprobe automatically on the [supported platforms](installation.md#video-processing).
+Base installations need a system FFmpeg for this path. The operation fails if
+no tool is available or the tool cannot parse the input.
 
 ### Video pixel removal is provider-specific
 
@@ -507,10 +606,10 @@ supported AI provenance metadata without transcoding streams.
 
 `video visible` and `remove_video_visible` additionally support the moving
 Sora 2 mascot with or without its wordmark, the current Veo four-point diamond, the legacy
-`Veo` text, the Seedance boxed `AI` label, the fixed Doubao `豆包AI生成`
+`Veo` text, the top-left Dreamina rounded `AI` badge, the Seedance boxed `AI` label, the fixed Doubao `豆包AI生成`
 label, the fixed `Dola AI` text, the Hailuo AI
-MINIMAX/Hailuo AI composite label, and the bottom-right Kling AI `KLING AI` or
-`KlingAI` label with its version suffix. Detection requires a recurring visual
+MINIMAX/Hailuo AI composite label, the Vidu Q3 wordmark, the Alibaba Wan corner mark, and the bottom-right Kling AI `KLING AI` or
+`KlingAI` label with its version suffix (`video erase` / `remove_video_region` handles user-specified `(x, y, w, h)` regions). Detection requires a recurring visual
 candidate across adjacent frames. Fixed-mark candidates must remain anchored rather than
 drifting with a scene object. Kling AI also requires a bright low-saturation
 candidate near the expected frame edge. Provider provenance can recover
@@ -553,8 +652,9 @@ Genjutsu clip's wood grain drifted a few pixels while a real overlay never
 moves).
 A label shown only on the opening frames, as China's labeling rules allow, is
 filled for at most `min_stable_frames` beyond its last detected frame. Google video
-SynthID has an oracle-certified VAE removal path, while other proprietary
-invisible video watermarks have no registered attack.
+SynthID has an oracle-certified VAE removal path. Seedance has the separate
+experimental Python pixel recipe described above, with limited CapCut evidence.
+Other proprietary invisible video watermarks have no registered attack.
 
 Visible removal transcodes the video stream and copies the complete audio
 stream without shortening an audio tail. Completed visible and invisible
@@ -579,9 +679,13 @@ audio offset are preserved through ffmpeg timestamp passthrough.
 The encoder is source-aware for common 8-bit inputs: it probes and preserves
 supported chroma sampling, recognized color metadata, encoder time base, and
 MP4/MOV track timescale instead of accepting ffmpeg's implicit `yuv444p`
-raw-BGR output. OpenCV still decodes through 8-bit BGR, so HDR/high-bit-depth
-inputs are rejected before encoding rather than silently falling back to
-`yuv420p`. The synthetic
+raw-BGR output. 10-bit `yuv420p10le`, `yuv422p10le`, and `yuv444p10le`
+sources, HDR transfers included, are decoded as 16-bit BGR through ffmpeg and
+re-encoded at the same depth with libx265 (VP9 profile 2 for WebM) and their
+BT.2020/PQ/HLG color tags across `video visible` (including stationary-matte
+alpha precalibration), `video invisible`, `Wan 2.1`, and single-pass
+`remove_video_all`. Other high-bit-depth inputs (12-bit, for example) are
+rejected before encoding rather than silently falling back to `yuv420p`. The synthetic
 Sora/OpenCV full-clip CI gate covers complete removal, untouched-region PSNR,
 frame count, frame rate, duration, copied-audio identity, source stream
 properties, paired temporal deltas against an independently encoded
@@ -606,13 +710,11 @@ write and strip the FLV form, but writing the nonstandard AVI child for fixture
 generation requires dedicated muxer support, so the AVI reader is verified
 against an exact synthetic RIFF structure.
 
-MP4/MOV/M4V metadata removal now stream-copies the container in bounded chunks,
-keeps every box size and media offset fixed, and publishes atomically. The
-large-`mdat` regression rejects a full-source `read_bytes()` call and verifies
-that the encoded payload is byte-identical. HEIF/AVIF/JPEG-XL image metadata
-still uses the in-memory path because their XMP/EXIF items may live inside
-`mdat`/`idat` and require bounded format-item parsing before that path can
-stream safely.
+MP4/MOV/M4V and HEIF/AVIF/JPEG-XL ISOBMFF metadata removal stream-copies the
+container in bounded chunks, keeps every box size, ``iloc`` item offset, and
+media offset fixed, and publishes atomically. The large-`mdat` regressions
+reject a full-source `read_bytes()` call and verify that the encoded payload is
+byte-identical.
 
 ### Metadata transformation is fail safe
 
@@ -641,7 +743,10 @@ and transformations. A negative result is not a universal negative.
 The `trustmark` extra adds Adobe TrustMark decoding. The implementation retains
 an additional JPEG re-encode gate and requires the binary payload and schema to
 remain identical because isolated decoder hits can otherwise be content noise.
-It accepts Variant P schemas 0-2. Variant Q requires a different model, and
+It accepts schemas 0-2 across Variants P, Q, and C (`identify` scans Variant P
+by default and adds Variant Q or C when C2PA declares `com.adobe.trustmark.Q` or
+`com.adobe.trustmark.C`, while direct API callers can pass
+`variant="P" | "Q" | "C"` to `detect_trustmark` and `remove_trustmark`), and
 schema 3 is rejected at the measured precision threshold. The extra requires
 `trustmark>=0.9.2`, which supports NumPy 2 and Python 3.13-3.14. The current TrustMark dependency line resolves
 `lightning` and `pytorch-lightning` 2.6.6, which contain the published fixes
@@ -700,3 +805,15 @@ Removing file-local signals does not remove:
 - legal disclosure duties.
 
 See [scope, safety, and legal notes](legal-and-safety.md).
+
+## Experimental public video messages
+
+`video message` requires the independently known encoder message. It does not
+detect arbitrary unknown watermarks or identify AI origin. A complete negative
+means that this target fell below the project receiver threshold under pinned
+public weights; it does not establish complete erasure or provider compatibility.
+The processing route accepts one video stream (CFR, VFR, or non-zero start PTS)
+with optional audio and MP4/MOV/M4V/MKV/WebM output. It downsamples and can
+alter texture and motion visibly.
+Read delivered-file quality and before/after evidence. Audio marks remain outside
+its checks. See the [command contract](cli.md#public-model-video-messages-experimental).

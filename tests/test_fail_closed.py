@@ -264,7 +264,10 @@ class TestSkippedStepsAreFailures:
         assert [p for p in probed if p.name != clean_png.name] == []
 
     def test_metadata_remove_reports_a_missing_ffmpeg_without_a_traceback(self, tmp_path, monkeypatch):
+        from remove_ai_watermarks import video_tools
+
         monkeypatch.setattr(shutil, "which", lambda _name: None)
+        monkeypatch.setattr(video_tools, "_bundled_tools", lambda: None)
         source = tmp_path / "x.webm"
         source.write_bytes(b"\x1a\x45\xdf\xa3\x80")  # an empty EBML header tiles the file
         result = _invoke(["metadata", "--remove", str(source), "-o", str(tmp_path / "out.webm")])
@@ -296,10 +299,15 @@ class TestEmptyBatch:
     def test_image_batch(self, tmp_path):
         indir = tmp_path / "in"
         indir.mkdir()
-        (indir / "notes.txt").write_text("not an image")
+        (indir / "notes.bin").write_bytes(b"\x00\x01\x02")
         result = _invoke(["batch", str(indir), "-o", str(tmp_path / "out")])
         assert result.exit_code == 2, result.output
         assert not (tmp_path / "out").exists()
+
+        (indir / "notes.txt").write_text("not an image")
+        vis_result = _invoke(["batch", str(indir), "--mode", "visible", "-o", str(tmp_path / "out_vis")])
+        assert vis_result.exit_code == 2, vis_result.output
+        assert not (tmp_path / "out_vis").exists()
 
     def test_video_batch(self, tmp_path):
         indir = tmp_path / "in"

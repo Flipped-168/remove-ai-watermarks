@@ -19,24 +19,35 @@ fixed message. The 0.9 threshold is this adapter's explicit rule, not an
 upstream constant; upstream reports accuracy curves rather than a verdict.
 
 Nothing here contacts a provenance oracle or provider API, and none of this
-ships in the installed CLI or the public Python API.
+ships in the installed CLI or the public Python API. Model pins and raw-output
+validation are shared with the optional library decoder.
 """
 
 from __future__ import annotations
 
+# ruff: noqa: E402 - Bootstrap the source layout before sharing model assets.
 import hashlib
 import os
+import sys
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+if str(_REPO_SRC) not in sys.path:
+    sys.path.insert(0, str(_REPO_SRC))
+
+from remove_ai_watermarks._internal.video_message_models import (
+    ASSETS,
+    validate_logits,
+)
+from remove_ai_watermarks._internal.video_message_models import SOURCE_COMMIT as SOURCE_COMMIT
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-JIT_URL = "https://dl.fbaipublicfiles.com/videoseal/y_256b_img.jit"
-JIT_SHA256 = "5c7a4581c36fc6090aafdcfb3999123bae5172a4847f22e2da4e7fd1a39d1e1b"
-SOURCE_COMMIT = "870ca7fb33578b90f14c602016b6c2788096226e"
+JIT_URL, JIT_SHA256 = ASSETS["videoseal"]
 N_BITS = 256
 MESSAGE_SEED = 7
 DETECTION_BIT_ACCURACY_THRESHOLD = 0.9
@@ -51,12 +62,11 @@ CACHE_DIR = Path(
 
 
 @dataclass(frozen=True)
-class VideoSealReading:
-    """Aggregated decode of one video against the oracle's fixed message."""
+class VideoSealImageReading:
+    """Decoded bits and matched-message accuracy for one image."""
 
     bit_accuracy: float
     decoded_bits: tuple[int, ...]
-    per_frame_bit_accuracy: tuple[float, ...]
 
     @property
     def detected(self) -> bool:
@@ -66,6 +76,13 @@ class VideoSealReading:
     @property
     def label(self) -> str:
         return "".join(f"{byte:02x}" for byte in _bytes(self.decoded_bits))
+
+
+@dataclass(frozen=True)
+class VideoSealReading(VideoSealImageReading):
+    """Aggregated decode of one video against the oracle's fixed message."""
+
+    per_frame_bit_accuracy: tuple[float, ...]
 
 
 def _bytes(bits: Sequence[int]) -> bytes:
@@ -144,13 +161,32 @@ def embed(model: object, frames: object, message: Sequence[int]) -> object:
     return marked.permute(0, 2, 3, 1).numpy()
 
 
-def embed_image(model: object, pixels: object, message: Sequence[int]) -> object:
-    """Embed a message into one RGB image in [0, 1] (H, W, 3)."""
+def _image_pixels_f32(pixels: object) -> object:
+    import numpy as np
+
+    array = np.asarray(pixels)
+    if array.ndim != 3 or array.shape[2] != 3:
+        raise ValueError(f"VideoSeal image mode expects HxWx3 RGB pixels, got {array.shape}")
+    values = array.astype(np.float32) / 255.0 if array.dtype == np.uint8 else np.asarray(array, dtype=np.float32)
+    if not np.isfinite(values).all() or float(values.min()) < 0.0 or float(values.max()) > 1.0:
+        raise ValueError("VideoSeal image RGB pixels must be finite and in [0, 1]")
+    return values
+
+
+def _image_tensor(pixels: object) -> object:
     import numpy as np
     import torch
 
-    array = torch.from_numpy(np.ascontiguousarray(pixels, dtype=np.float32))
-    tensor = array.permute(2, 0, 1).unsqueeze(0)
+    values = _image_pixels_f32(pixels)
+    array = torch.from_numpy(np.ascontiguousarray(values, dtype=np.float32))
+    return array.permute(2, 0, 1).unsqueeze(0)
+
+
+def embed_image(model: object, pixels: object, message: Sequence[int]) -> object:
+    """Embed a message into one RGB image in [0, 1] (H, W, 3)."""
+    import torch
+
+    tensor = _image_tensor(pixels)
     msg = torch.tensor([list(message)], dtype=torch.float32)
     with torch.no_grad():
         marked = model.embed(tensor, msg, is_video=False)
@@ -159,16 +195,29 @@ def embed_image(model: object, pixels: object, message: Sequence[int]) -> object
 
 def decode_image(model: object, pixels: object) -> tuple[int, ...]:
     """Decode the message bits from one RGB image."""
-    import numpy as np
     import torch
 
-    array = torch.from_numpy(np.ascontiguousarray(pixels, dtype=np.float32))
-    tensor = array.permute(2, 0, 1).unsqueeze(0)
+    tensor = _image_tensor(pixels)
     with torch.no_grad():
         predictions = model.detect(tensor, is_video=False)
     if isinstance(predictions, dict):
         predictions = predictions["preds"]
     return tuple(int(bit) for bit in (predictions[:, 1:] > 0).to(torch.int64).view(-1).tolist())
+
+
+def read_image(
+    model: object,
+    pixels: object,
+    *,
+    message: Sequence[int] | None = None,
+) -> VideoSealImageReading:
+    """Decode one image and compare its bits with the oracle's fixed message."""
+    expected = message_bits() if message is None else tuple(message)
+    decoded = decode_image(model, pixels)
+    if len(decoded) != len(expected):
+        raise ValueError(f"decoded bit count {len(decoded)} does not match expected {len(expected)}")
+    accuracy = sum(int(bit == want) for bit, want in zip(decoded, expected, strict=True)) / len(expected)
+    return VideoSealImageReading(bit_accuracy=accuracy, decoded_bits=decoded)
 
 
 def _aggregate_bit_preds(bit_preds: object, aggregation: str) -> object:
@@ -195,11 +244,11 @@ def _aggregate_bit_preds(bit_preds: object, aggregation: str) -> object:
 
 
 def _raw_preds(model: object, tensor: object) -> object:
-    """One detector pass; the TorchScript build returns the tensor directly."""
+    """One validated detector pass; invalid logits never become absence."""
     preds = model.detect(tensor, is_video=True)
     if isinstance(preds, dict):
         preds = preds["preds"]
-    return preds
+    return validate_logits(preds, len(tensor))
 
 
 def read(
@@ -234,12 +283,12 @@ def read(
     )
 
 
-def read_aggregation_matrix(model: object, frames: object) -> dict[str, float]:
+def read_aggregation_matrix(model: object, frames: object, *, message: Sequence[int] | None = None) -> dict[str, float]:
     """Bit accuracy under every supported frame aggregation, one detect pass."""
     import numpy as np
     import torch
 
-    expected = message_bits()
+    expected = message_bits() if message is None else tuple(message)
     array = torch.from_numpy(np.ascontiguousarray(frames, dtype=np.float32))
     tensor = array.permute(0, 3, 1, 2)
     with torch.no_grad():

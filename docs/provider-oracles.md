@@ -1,9 +1,10 @@
 # Provider oracle tooling
 
-`scripts/provider_oracles.py` is the development-only entry point for the four
+`scripts/provider_oracles.py` is the development-only entry point for the eight
 remote watermark-oracle families used by this project. It drives Gemini through
 the user's real authenticated Chrome and drives every other public Web surface,
-including SynthID Detector, through isolated Playwright. It keeps provider scope, execution identity,
+including SynthID Detector, Kling AI Content Detection, and Cartesia Watermark
+Detector, through isolated Playwright. It keeps provider scope, execution identity,
 immutable media, and verbatim results in one format without exposing any oracle
 through the installed CLI or public Python API.
 
@@ -11,20 +12,27 @@ through the installed CLI or public Python API.
 
 | Surface key | Provider signal | Access | Project evidence |
 | --- | --- | --- | --- |
+| `cartesia-api` | Cartesia Sonic watermark | Official Cartesia Watermark Detection API (`X-API-Key`) | None recorded |
+| `elevenlabs-api` | ElevenLabs waveform watermark | Official ElevenLabs Content Provenance API (`xi-api-key`) | Audio |
 | `openai-api` | OpenAI SynthID | Official Content Provenance API | Images |
 | `microsoft-api` | Microsoft InvisMark | Azure Content Provenance Detection API | Images |
+| `resemble-api` | Resemble Perth v1/v2 (+ auxiliary SynthID) | Official Resemble Watermark Detection API (`Bearer`) | None recorded |
+| `cartesia-web` | Cartesia Sonic watermark | Public Cartesia detector (Cloudflare Turnstile gated) | None recorded |
 | `gemini-web` | Google SynthID | User's authenticated Chrome | Images and videos |
+| `kling-web` | Kling blind watermark (H.264 SEI + TC260) | Isolated Playwright probe; user's authenticated Chrome on sign-in gate | Images and videos |
 | `synthid-web` | Partner SynthID | Anonymous Playwright page at synthid.com | None recorded |
-| `meta-web` | Meta Content Seal | Anonymous Meta identification page | Images |
+| `meta-web` | Meta Content Seal (`VideoSeal v4`) | Anonymous Meta identification page | Images and videos |
 | `microsoft-web` | Microsoft InvisMark | Public Azure AI validation page | Images |
 | `openai-web` | OpenAI SynthID | Public web verifier | Images |
 
 ## Surface priority
 
 The default selection order is API first, then Web. OpenAI therefore plans
-`openai-api` before `openai-web`, and Microsoft plans `microsoft-api` before
-`microsoft-web`. Google and Meta currently have no usable API adapter in this
-tooling, so each of their Web surfaces is primary. Google has two: `gemini-web`
+`openai-api` before `openai-web`, Microsoft plans `microsoft-api` before
+`microsoft-web`, and Cartesia plans `cartesia-api` before `cartesia-web`.
+ElevenLabs and Resemble have only an API surface. Google, Meta, and Kling
+currently have no usable API adapter in this tooling, so each of their Web
+surfaces is primary. Google has two: `gemini-web`
 and `synthid-web` at `https://synthid.com/`.
 
 Inspect the machine-readable order before preparing a batch:
@@ -36,8 +44,8 @@ uv run python scripts/provider_oracles.py plan google
 ```
 
 API-first is the default order. Run the API surface when this tooling has a
-usable route for the provider, media, and local configuration. Google and Meta
-have no API surface, so each of their Web oracles is primary. For Google that
+usable route for the provider, media, and local configuration. Google, Meta,
+and Kling have no API surface, so each of their Web oracles is primary. For Google that
 is `gemini-web`, then `synthid-web`. After a refusal, quota response, transport
 failure, or indeterminate verdict, record that result and continue with the next
 surface as its own acknowledged command, then the remaining configured account
@@ -295,8 +303,15 @@ Anyone doing the task may run those checks. Identify the finite set of
 configured slots before starting and prepare one immutable batch per slot.
 Record quota refusals as `refused` and service failures according to their
 actual response, leave remaining rows in that slot unsubmitted, and continue
-with the next slot, surface, or configured route. Do not ask for confirmation
-before that switch.
+with the next slot, surface, or configured route. Exception: when `gemini-web`
+returns an explicit modality-level quota refusal (such as `the video modality
+quota has been exceeded`) or an active modality quota-hold file (`status:
+"active"`) is on record for video or audio, stop same-modality `gemini-web`
+account rotation instead of switching Google `/u/N/` accounts to evade the
+hold; keep prepared Gemini batches frozen and unsubmitted until the hold clears
+and reuse exact prior upload-hash verdicts. Pass `--quota-hold PATH` to
+`run-web` (or call `assert_no_active_quota_hold`) to enforce active holds
+mechanically. Do not ask for confirmation before an allowed surface switch.
 
 Submit each frozen artifact at most once per slot in one pass. Keep every
 verbatim refusal, inconclusive reply, and disagreement between accounts. Stop
@@ -305,8 +320,9 @@ remains, and report anything still open. Do not start a new login. Each
 submitted artifact stays frozen inside its own batch. Do not change candidate
 pixels during the continuation.
 
-Each `openai-api` slot must name exactly one `api_key_env`. Put the corresponding
-values in the gitignored local `.env`, never in the slot JSON:
+Each `openai-api`, `elevenlabs-api`, `cartesia-api`, and `resemble-api` slot
+must name exactly one `api_key_env`. Put the corresponding values in the
+gitignored local `.env`, never in the slot JSON:
 
 ```dotenv
 OPENAI_API_KEY_1=replace-with-first-key
@@ -320,7 +336,8 @@ process environment value overrides the matching `.env` entry. It never prints
 the value. One call reads only its selected slot. After authentication,
 entitlement, quota, or transport failure, continue with the next configured
 slot in a new call. The no-slot compatibility path reads
-`OPENAI_API_KEY`.
+`OPENAI_API_KEY`, `ELEVENLABS_API_KEY`, `CARTESIA_API_KEY`, or
+`RESEMBLE_API_KEY` for the matching surface.
 
 Several Google accounts may share one real Chrome profile: give them distinct
 slot names and `google_account_index` values while keeping `browser_profile` the
@@ -355,8 +372,11 @@ For PNG, JPEG, and WebP, preparation strips AI provenance metadata and proves
 that the decoded RGBA pixels and format did not change. This prevents a C2PA
 result from masquerading as a pixel-watermark result. Video and audio are copied
 byte for byte; the manifest explicitly records that their metadata was not
-stripped. Use the matched-control protocols in [`synthid.md`](synthid.md) for
-video claims.
+stripped. Pass `--require-clean-media` when preparing clean-control or
+processed audio/video uploads so `prepare` verifies zero residual AI metadata,
+invisible watermark hints, or visible provider logos and records decoded
+per-stream SHA-256 digests (`stream_hashes`). Use the matched-control protocols
+in [`synthid.md`](synthid.md) for video claims.
 
 Before preparing any image for a SynthID oracle, visually inspect it and remove
 every visible AI-provider logo or label with the project's visible-mark remover.
@@ -405,14 +425,17 @@ uv sync --extra dev
 uv run playwright install chromium
 ```
 
-Gemini is the only surface excluded from the standalone runner, because it is
-the only one that requires a signed-in account. Invoke the project
-`provider-oracles` skill to drive that existing Chrome profile at the named
-`/u/N/` account. `synthid-web` is an anonymous page: `run-web` opens
-`https://synthid.com/` in isolated Playwright, attaches one prepared upload
-through the page's file input, and reads the explicit `Watermark detected`,
-`Watermark not detected`, or `SynthID was not detected` label. The portal has
-no `/u/N/` index. If the page says `Please sign in before detection.` and
+Gemini is excluded from the standalone runner because its checks use the
+user's signed-in Chrome account. Invoke the project `provider-oracles` skill
+to drive that existing profile at the named `/u/N/` account. For `synthid-web`,
+`run-web` first opens `https://synthid.com/` in isolated anonymous Playwright,
+attaches one prepared upload through the page's file input, and reads the
+explicit `Watermark detected`, `SynthID was detected`, `Watermark not detected`,
+or `SynthID was not detected` label. Conflicting labels remain indeterminate.
+The runner closes its isolated session after the first refused, indeterminate,
+or unreachable result, leaving the remaining manifest rows unsubmitted. Its
+summary reports `complete: false` for that partial pass. The portal has no
+`/u/N/` index. If the page says `Please sign in before detection.` and
 returns no watermark label, keep that row and continue the same prepared upload
 in the user's existing real Chrome. That session is direct: no proxy, no new
 login, and no cookie copy into the isolated browser. If that Chrome also asks
@@ -476,9 +499,12 @@ quota refusal is `refused`, a transport failure is `unreachable`, and unknown or
 changed page wording is `indeterminate`.
 
 Each provider mounts its file input before the upload handler is necessarily
-ready. Microsoft, Meta, and SynthID Detector reach a usable handler at network idle. OpenAI keeps
+ready. Microsoft and SynthID Detector reach a usable handler at network idle. OpenAI keeps
 background requests alive and never reaches network idle, so its observable
-readiness seam is the page `load` state instead. The adapter waits for the
+readiness seam is the page `load` state instead. Meta keeps background
+`/monitoring` requests open and never reaches network idle either, so its
+readiness seam is `load` plus visibility of the hydrated `Upload or drag an
+image, video, or audio file` dropzone. The adapter waits for the
 surface-specific state before assigning the file. OpenAI's static FAQ contains
 the lowercase phrase `generated with OpenAI tools`; only the exact title-cased
 result label may settle a positive result. Its generic `Something went wrong`
@@ -582,6 +608,81 @@ operation, ignores process proxy settings, and records Watermark separately
 from C2PA. The current adapter accepts JPEG, PNG, and WebP up to the provider's
 100 MiB limit. See Microsoft's
 [Content Provenance workflow](https://learn.microsoft.com/en-us/azure/ai-services/content-safety/how-to/how-to-provenance-detection).
+
+## ElevenLabs, Cartesia, and Resemble APIs, Kling Web, and Cartesia Web
+
+`scripts/provider_oracle_audio_apis.py` provides direct `httpx` (`trust_env=False`)
+adapters for ElevenLabs Content Provenance (`POST https://api.elevenlabs.io/v1/content-provenance/watermark`
+via `check-elevenlabs`), Cartesia Sonic watermark detection
+(`POST https://api.cartesia.ai/v1/watermark/detect` with `Cartesia-Version: 2026-08-14`
+via `check-cartesia`), and Resemble Perth watermark detection
+(`POST https://app.resemble.ai/api/v2/watermark/detect` + `GET .../detect/{uuid}/result`
+via `check-resemble --content-uri <https_url>`). By default, `check-elevenlabs`
+and `check-cartesia` strip AI container metadata into a
+temporary sibling and verify bit-exact decoded float32 PCM invariance
+(`ffmpeg -flags2 +skip_manual`) before transmitting one acknowledged multipart
+upload, so C2PA manifests cannot mask waveform watermark verdicts (`--keep-metadata`
+sends raw bytes when explicitly testing container-level behavior). `check-resemble`
+streams the caller-supplied HTTPS `--content-uri` first (redacting any presigned
+query signature from logs and stored responses) and verifies that its SHA-256
+matches the local `SOURCE` file before submitting one job, mapping `overall_status`
+(`present`/`degraded` -> `detected`, `absent` with complete coverage -> `not_detected`,
+`inconclusive` or incomplete audio coverage -> `indeterminate`) separately from
+the optional `synthid` boolean (`synthid_status`):
+
+```bash
+uv run python scripts/provider_oracles.py check-elevenlabs speech.mp3 \
+  --acknowledge-upload --env-file .env
+uv run python scripts/provider_oracles.py check-cartesia sonic.wav \
+  --acknowledge-upload --env-file .env
+uv run python scripts/provider_oracles.py check-resemble perth.wav \
+  --content-uri https://cdn.example.com/perth.wav --acknowledge-upload --env-file .env
+```
+
+On 2026-11-17, live `check-elevenlabs` verification across native long-form
+ElevenLabs exports (`Eleven Multilingual v2` `34.9 s` and `eleven_v3_dpo` `61.8 s`)
+confirmed that ElevenLabs embeds an inaudible payload-carrying waveform watermark
+(`unique_id`, `model`, `product`, `generated_at`) that survives lossless C2PA
+metadata stripping (`is_detected: true`) and `--method spectral` (`is_detected: true`),
+while `--method encodec`, `--method combined`, `--method focalcodec`, and
+multi-window `--method dac` (`34.9 s` 2-window and `61.8 s` 3-window MP3s) all
+returned HTTP 200 `{"is_detected": false, "details": null}`.
+
+For Web surfaces:
+
+- `kling-web` (`https://kling.ai/detection`): the frontend bundle renders three
+  separate detector rows (`Invisible watermark`, `AIGC metadata`, and
+  `C2PA manifest`, with a `10 detections` quota pool on authenticated sessions).
+  `parse_provider_result("kling-web", ...)` reads the `Invisible watermark` row
+  independently from `AIGC metadata` and `C2PA manifest`. Anonymous `run-web`
+  clicks `Start Detection` and records `indeterminate` when Kling opens its
+  mandatory sign-in modal (`Welcome to Kling AI`), never signing into a user
+  account automatically. On 2026-11-18 UTC, an authorized run in the user's
+  already-authenticated Chrome across 9 native Kling exports and ablations
+  (`provider-original.mp4`, `Kling 3.0 Turbo`, `Kling O3 Standard` with AAC
+  audio, and `Kling Image v3`) proved that what Kling labels
+  `Invisible watermark` on MP4 video is the H.264 `user_data_unregistered` SEI
+  `kling-ai` tag rather than a pixel or audio waveform mark: all three native
+  MP4 originals returned `Invisible watermark: Detected (Kling AI)`, and
+  lossless `remove_video_metadata` alone (stream-copying H.264 video and AAC
+  audio while scrubbing `kling_sei` and TC260 `AIGC`) flipped all three to
+  `Invisible watermark: Not detected` and `No supported signal was detected.`
+  On `Kling Image v3` PNG, `Invisible watermark` returned `Failed` and lossless
+  `remove_ai_metadata` cleared `AIGC metadata: Detected (Kling AI)` to
+  `No supported signal was detected.`
+- `cartesia-web` (`https://www.cartesia.ai/watermark-detector`): `run-web`
+  proceeds directly under `--acknowledge-uploads` without an extra Terms flag,
+  but on 2026-11-18 UTC the live form embedded a Cloudflare Turnstile gate
+  (`input[name="cf-turnstile-response"]`) that keeps `Check for watermark`
+  disabled in isolated Playwright; `run-web` detects the Turnstile gate and
+  stops immediately with `refused` rather than waiting out or attempting to
+  bypass the challenge. Prefer `cartesia-api` (`check-cartesia`) when an API key
+  is available.
+- `meta-web` (`https://www.meta.ai/identification/`): on 2026-11-17, encoding a
+  native `Muse Image 1` export (`ID: AXZpZGVvc2VhbHY0X2NhX3NjbOQFLyN-TEfk`,
+  `VideoSeal v4`) into an H.264 MP4 returned `AI signatures were found` (`detected`),
+  and regenerating that MP4 with `remove_video_invisible(..., profile="synthid")`
+  returned `No AI signatures from Meta were found` (`not_detected`).
 
 ## Live cross-provider smoke
 

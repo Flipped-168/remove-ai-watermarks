@@ -53,6 +53,17 @@ class _VisibleInput:
     alpha: NDArray[Any] | None = None
     path: Path | None = None
     provenance: frozenset[str] = frozenset()
+    vetoed_marks: frozenset[str] = frozenset()
+
+
+def _visible_context(path: Path) -> tuple[frozenset[str], frozenset[str]]:
+    """Confirmed vendor keys and provenance-vetoed marks for ``path``; empty on failure."""
+    with suppress(Exception):
+        from remove_ai_watermarks import identify
+
+        rep = identify.identify(path, check_visible=False, check_invisible=False)
+        return _provenance_from_report(rep, path), _vetoed_marks_from_report(rep)
+    return frozenset(), frozenset()
 
 
 def visible_provenance(source: str | Path) -> frozenset[str]:
@@ -74,15 +85,7 @@ def visible_provenance(source: str | Path) -> frozenset[str]:
     Best-effort: any read error yields an empty set (no relaxation). Metadata-only, so
     it never loads cv2/torch.
     """
-    import contextlib
-
-    path = Path(source)
-    with contextlib.suppress(Exception):
-        from remove_ai_watermarks import identify
-
-        rep = identify.identify(path, check_visible=False, check_invisible=False)
-        return _provenance_from_report(rep, path)
-    return frozenset()
+    return _visible_context(Path(source))[0]
 
 
 def _tc260_vendors(path: Path) -> frozenset[str]:
@@ -105,6 +108,13 @@ def _tc260_vendors(path: Path) -> frozenset[str]:
     return frozenset()
 
 
+def _vetoed_marks_from_report(report: Any) -> frozenset[str]:
+    """Marks vetoed by trusted provenance naming a different AI vendor."""
+    if getattr(report, "trusted_non_google_vendor", None):
+        return frozenset({"gemini"})
+    return frozenset()
+
+
 def _load_visible_input(source: str | Path | NDArray[Any]) -> _VisibleInput:
     """Normalize a path/array source without making the public operation stateful."""
     if not isinstance(source, (str, Path)):
@@ -116,7 +126,8 @@ def _load_visible_input(source: str | Path | NDArray[Any]) -> _VisibleInput:
     bgr, alpha = image_io.read_bgr_and_alpha(path)
     if bgr is None:
         raise ValueError(f"Could not read image: {source}")
-    return _VisibleInput(bgr=bgr, alpha=alpha, path=path, provenance=visible_provenance(path))
+    provenance, vetoed = _visible_context(path)
+    return _VisibleInput(bgr=bgr, alpha=alpha, path=path, provenance=provenance, vetoed_marks=vetoed)
 
 
 def _write_visible_result(
@@ -238,6 +249,7 @@ def remove_visible_detailed(
         loaded.bgr,
         sensitivity=sensitivity,
         provenance=loaded.provenance,
+        vetoed_marks=loaded.vetoed_marks,
         backend=backend,
     )
     if output is not None:
@@ -292,7 +304,6 @@ class InvisibleOptions:
     tile_size: int = 1024
     tile_overlap: int = 128
     text_manifest: Path | None = None
-    fidelity_anchor: bool = False
 
 
 # What the invisible stage did. "unavailable" is the one outcome the caller must
@@ -364,11 +375,11 @@ class _SourceEvidence:
                 self._evidence = extract_provenance_evidence(self._path)
         return self._evidence
 
-    def visible_provenance(self) -> frozenset[str]:
-        """Vendor keys the metadata confirms; empty on any failure (no relaxation)."""
+    def visible_context(self) -> tuple[frozenset[str], frozenset[str]]:
+        """Confirmed vendor keys and provenance-vetoed marks; empty on failure."""
         evidence = self._extract()
         if evidence is None:
-            return frozenset()
+            return frozenset(), frozenset()
         # The suppress spans the VERDICT and the mapping, not just the extraction --
         # `visible_provenance` fails safe as a whole, and a raise here would escape as a
         # traceback where the old code returned an empty set.
@@ -376,8 +387,12 @@ class _SourceEvidence:
             from remove_ai_watermarks.identify import identify_from_evidence
 
             report = identify_from_evidence(evidence)
-            return _provenance_from_report(report, self._path)
-        return frozenset()
+            return _provenance_from_report(report, self._path), _vetoed_marks_from_report(report)
+        return frozenset(), frozenset()
+
+    def visible_provenance(self) -> frozenset[str]:
+        """Vendor keys the metadata confirms; empty on any failure (no relaxation)."""
+        return self.visible_context()[0]
 
     def has_invisible_target(self) -> bool:
         """Whether a diffusion target exists. True on any failure -- see the fail-safe
@@ -387,13 +402,12 @@ class _SourceEvidence:
         if evidence is None:
             return True
         try:
-            from remove_ai_watermarks._internal.c2pa import c2pa_info_has_removal_hint
-            from remove_ai_watermarks.identify import identify_from_evidence
+            from remove_ai_watermarks.identify import identify_from_evidence, report_has_removal_hint
 
             report = identify_from_evidence(evidence, image_path=self._path, check_invisible=True)
         except Exception:
             return True
-        return report.ai_from_metadata or c2pa_info_has_removal_hint(evidence.c2pa_info)
+        return report_has_removal_hint(report, evidence.c2pa_info)
 
 
 def _provenance_from_report(report: Any, path: Path) -> frozenset[str]:
@@ -430,6 +444,7 @@ def remove_all(
     sensitivity: Sensitivity = "auto",
     invisible: InvisibleOptions | None = None,
     force: bool = False,
+    include_invisible: bool = True,
     engine: Any | None = None,
     progress: Callable[[str, str], None] | None = None,
 ) -> RemoveAllResult:
@@ -487,10 +502,12 @@ def remove_all(
     staged = Path(tmp_name)
     try:
         # ── 1. Visible marks ──
+        vis_provenance, vis_vetoed = evidence.visible_context()
         visible = watermark_registry.remove_auto_marks_detailed(
             image,
             sensitivity=sensitivity,
-            provenance=evidence.visible_provenance(),
+            provenance=vis_provenance,
+            vetoed_marks=vis_vetoed,
             backend=backend,
         )
         result, removed = visible.image, visible.labels
@@ -500,7 +517,11 @@ def remove_all(
             raise OSError(f"failed to write the staged intermediate: {staged}")
 
         # ── 2. Invisible watermark ──
-        outcome = _run_invisible(src, staged, staged, opts, engine, say, evidence, force)
+        outcome: InvisibleOutcome = (
+            _run_invisible(src, staged, staged, opts, engine, say, evidence, force)
+            if include_invisible
+            else "no-signal"
+        )
 
         if alpha is not None and outcome == "removed":
             # Diffusion bakes EXIF into its RGB pixels. Apply the same transform to
@@ -605,7 +626,6 @@ def _run_invisible(
         tile_size=opts.tile_size,
         tile_overlap=opts.tile_overlap,
         text_manifest=opts.text_manifest,
-        fidelity_anchor=opts.fidelity_anchor,
     )
     say("invisible", "removed")
     return "removed"
@@ -654,6 +674,7 @@ def remove_batch(
     sensitivity: Sensitivity = "auto",
     invisible: InvisibleOptions | None = None,
     force: bool = False,
+    include_invisible: bool = True,
     engine: Any | None = None,
     progress: Callable[[Path, str, str], None] | None = None,
 ) -> BatchSummary:
@@ -691,7 +712,18 @@ def remove_batch(
     for img_path in sources:
         out_path = out_dir / img_path.name
         try:
-            result = _run_batch_one(img_path, out_path, mode, backend, sensitivity, invisible, force, engine, say)
+            result = _run_batch_one(
+                img_path,
+                out_path,
+                mode,
+                backend,
+                sensitivity,
+                invisible,
+                force,
+                include_invisible,
+                engine,
+                say,
+            )
         except Exception as exc:
             # A missing pixel stack is a property of the ENVIRONMENT, not of this
             # file, and per-file handling turned one absent package into an error
@@ -722,6 +754,7 @@ def _run_batch_one(
     sensitivity: Sensitivity,
     invisible: InvisibleOptions | None,
     force: bool,
+    include_invisible: bool,
     engine: Any | None,
     say: Callable[[Path, str, str], None],
 ) -> BatchItemResult:
@@ -737,6 +770,7 @@ def _run_batch_one(
             sensitivity=sensitivity,
             invisible=invisible,
             force=force,
+            include_invisible=include_invisible,
             engine=engine,
             progress=lambda stage, detail: say(img_path, stage, detail),
         )
@@ -769,6 +803,7 @@ def _run_batch_one(
             loaded.bgr,
             sensitivity=sensitivity,
             provenance=loaded.provenance,
+            vetoed_marks=loaded.vetoed_marks,
             backend=backend,
         )
         if not image_io.write_bgr_with_alpha(

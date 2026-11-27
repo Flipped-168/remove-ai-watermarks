@@ -22,7 +22,8 @@ Entries:
   - ``doubao`` -- ByteDance Doubao "豆包AI生成" text strip, bottom-right.
   - ``jimeng`` -- ByteDance Jimeng / Dreamina "★ 即梦AI" wordmark, bottom-right.
   - ``qwen`` -- Alibaba Cloud Qwen "千问AI生成" text or three-lobe symbol, bottom-right.
-  - ``kling`` -- Kuaishou Kling AI "可灵AI 3.0" / "KlingAI 3.0" strip, bottom-right.
+  - ``wan`` -- Alibaba Wan logo and "Wan" wordmark, bottom-right.
+  - ``kling`` -- Kuaishou Kling AI "可灵AI 3.0/4.0" / "KlingAI 3.0/4.0" strip, bottom-right.
   - ``yuanbao`` -- Tencent Yuanbao "元宝 / AI生成" two-line mark, bottom-right.
   - ``dola`` -- ByteDance Dola "Dola AI" image disclosure, bottom-right.
   - ``workbuddy`` -- Tencent WorkBuddy "AI生成 / WORKBUDDY" disclosure, bottom-right.
@@ -38,6 +39,8 @@ Entries:
   - ``openart`` -- OpenArt "OpenArt" wordmark (bowtie/infinity icon + brand name),
     frame-center; UNCALIBRATED (one confirmed real case, no captured corpus), see
     ``openart_engine.py``.
+  - ``genspark`` -- Genspark sparkle badge and "Genspark" wordmark, frame-center;
+    provisional calibration (see ``genspark_engine.py``).
 """
 
 from __future__ import annotations
@@ -47,7 +50,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from numpy.typing import NDArray
 
@@ -163,6 +166,7 @@ class Context:
 
     sensitivity: Sensitivity = "auto"
     provenance: frozenset[str] = frozenset()
+    vetoed_marks: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         validate_sensitivity(self.sensitivity)
@@ -462,6 +466,7 @@ _ENGINE_CLASS: dict[str, tuple[str, str]] = {
     "microsoft": ("microsoft_engine", "MicrosoftEngine"),
     "generic_ai_label": ("generic_ai_label_engine", "GenericAiLabelEngine"),
     "openart": ("openart_engine", "OpenArtEngine"),
+    "genspark": ("genspark_engine", "GensparkEngine"),
     "wan": ("wan_engine", "WanEngine"),
 }
 
@@ -529,6 +534,24 @@ def fill(image: NDArray[Any], mask: NDArray[Any], *, backend: Backend = "auto") 
     from remove_ai_watermarks import region_eraser
 
     return region_eraser.erase(image, mask=mask, backend=resolve_backend(backend))
+
+
+def backend_prefers_batching(backend: Backend) -> bool:
+    """Return True when ``backend`` resolves to a CUDA ONNX session that benefits from batching."""
+    from remove_ai_watermarks import region_eraser
+
+    return region_eraser.backend_prefers_batching(resolve_backend(backend))
+
+
+def fill_batch(
+    items: Sequence[tuple[NDArray[Any], NDArray[Any]]],
+    *,
+    backend: Backend = "auto",
+) -> list[NDArray[Any]]:
+    """Batch counterpart to :func:`fill` for multi-frame video inpainting."""
+    from remove_ai_watermarks import region_eraser
+
+    return region_eraser.erase_batch(items, backend=resolve_backend(backend))
 
 
 # ── Detection adapters (verdict + bbox; no mask work on this path) ──
@@ -739,10 +762,11 @@ _REGISTRY: tuple[KnownMark, ...] = (
     ),
     _text_mark(
         "kling",
-        "Kling AI 可灵AI / KlingAI 3.0 text",
+        "Kling AI 可灵AI / KlingAI 3.0/4.0 text",
         "bottom-right",
-        platform="Kuaishou Kling AI (visible 可灵AI / KlingAI 3.0 mark detected)",
+        platform="Kuaishou Kling AI (visible 可灵AI / KlingAI mark detected)",
         manufacturer="kuaishou",
+        provenance_platform_tokens=("kling",),
     ),
     _text_mark(
         "yuanbao",
@@ -766,8 +790,6 @@ _REGISTRY: tuple[KnownMark, ...] = (
         "bottom-right",
         platform="WorkBuddy (visible AI content disclosure)",
         manufacturer="tencent",
-        label_regime=None,
-        provenance_signals=(),
     ),
     # Samsung Galaxy AI is a device editing marker (samsung_genai), not a TC260 label.
     _text_mark(
@@ -862,6 +884,15 @@ _REGISTRY: tuple[KnownMark, ...] = (
         "frame-center",
         platform="OpenArt (visible OpenArt mark detected)",
         manufacturer="openart",
+        label_regime=None,
+        provenance_signals=(),
+    ),
+    _text_mark(
+        "genspark",
+        "Genspark badge and wordmark",
+        "frame-center",
+        platform="Genspark (visible Genspark mark detected)",
+        manufacturer="genspark",
         label_regime=None,
         provenance_signals=(),
     ),
@@ -1058,9 +1089,11 @@ def decide(candidates: list[Candidate], context: Context) -> list[Decision]:
     which needs the strict-detected siblings for ``auto`` cross-mark corroboration) and
     the Jimeng pill/label gate (:func:`_keep_pill`). No image, no I/O -- so it is unit-testable in isolation and
     the same decision drives every caller."""
-    strict_keys = {c.key for c in candidates if c.detected_strict}
+    strict_keys = {c.key for c in candidates if c.detected_strict and c.key not in context.vetoed_marks}
     fired: list[Decision] = []
     for c in candidates:
+        if c.key in context.vetoed_marks:
+            continue
         trust = resolve_trust(
             c.key, sensitivity=context.sensitivity, provenance=context.provenance, strict_keys=strict_keys
         )
@@ -1105,6 +1138,7 @@ def remove_auto_marks_detailed(
     *,
     sensitivity: Sensitivity = "auto",
     provenance: frozenset[str] = frozenset(),
+    vetoed_marks: frozenset[str] = frozenset(),
     backend: Backend = "auto",
 ) -> VisibleRemovalResult:
     """Fill every decided mark once, then validate each result without editing it.
@@ -1132,7 +1166,7 @@ def remove_auto_marks_detailed(
     input is still unchanged. Later marks retain the historical re-detection on the
     progressively modified image, so overlapping/co-firing marks cannot act on stale
     evidence."""
-    context = Context(sensitivity=sensitivity, provenance=provenance)
+    context = Context(sensitivity=sensitivity, provenance=provenance, vetoed_marks=vetoed_marks)
     result = image
     removals: list[MarkRemovalResult] = []
     resolved_backend: Literal["cv2", "migan", "lama"] | None = None
@@ -1206,6 +1240,7 @@ def remove_auto_marks(
     *,
     sensitivity: Sensitivity = "auto",
     provenance: frozenset[str] = frozenset(),
+    vetoed_marks: frozenset[str] = frozenset(),
     backend: Backend = "auto",
 ) -> tuple[NDArray[Any], list[str]]:
     """Compatibility wrapper returning the filled image and removed labels.
@@ -1218,6 +1253,7 @@ def remove_auto_marks(
         image,
         sensitivity=sensitivity,
         provenance=provenance,
+        vetoed_marks=vetoed_marks,
         backend=backend,
     )
     return report.image, report.labels

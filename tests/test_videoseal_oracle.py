@@ -121,3 +121,55 @@ class TestImageMode:
 
         np.testing.assert_allclose(marked, pixels)
         assert videoseal_oracle.decode_image(Model(), marked) == message
+
+    def test_read_image_scores_uint8_and_float32_pixels(self) -> None:
+        torch = pytest.importorskip("torch")
+        message = (1, 1, 1, 1, 1, 1, 1, 1, 0, 0)
+
+        class Model:
+            def detect(self, tensor: object, *, is_video: bool) -> object:
+                assert is_video is False
+                assert tensor.dtype == torch.float32
+                assert float(tensor.min()) >= 0.0
+                assert float(tensor.max()) <= 1.0
+                return {"preds": torch.tensor([[9.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0]])}
+
+        uint8_pixels = np.full((2, 4, 3), 128, dtype=np.uint8)
+        reading = videoseal_oracle.read_image(Model(), uint8_pixels, message=message)
+
+        assert reading.bit_accuracy == pytest.approx(0.9)
+        assert reading.detected is True
+        assert reading.label == "ff40"
+
+        with pytest.raises(ValueError, match="does not match expected 4"):
+            videoseal_oracle.read_image(Model(), uint8_pixels, message=(1, 0, 1, 0))
+
+
+@pytest.mark.parametrize("reader", [videoseal_oracle.read, videoseal_oracle.read_aggregation_matrix])
+@pytest.mark.parametrize("fault", ["nan", "inf", "frame_count", "bit_count", "rank", "empty", "empty_clip"])
+def test_invalid_video_logits_cannot_become_a_negative(reader, fault):
+    torch = pytest.importorskip("torch")
+    values = torch.zeros(2, 257)
+    frames = np.zeros((2, 2, 4, 3), dtype=np.float32)
+    if fault == "nan":
+        values[0, 1] = float("nan")
+    elif fault == "inf":
+        values[0, 1] = float("inf")
+    elif fault == "frame_count":
+        values = values[:1]
+    elif fault == "bit_count":
+        values = values[:, :-1]
+    elif fault == "rank":
+        values = values[:, None]
+    else:
+        values = values[:0]
+        if fault == "empty_clip":
+            frames = frames[:0]
+
+    class Model:
+        def detect(self, tensor, *, is_video):
+            assert is_video is True
+            return {"preds": values}
+
+    with pytest.raises(RuntimeError, match="invalid video logits"):
+        reader(Model(), frames)

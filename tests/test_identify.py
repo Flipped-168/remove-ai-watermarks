@@ -857,10 +857,41 @@ class TestIdentifyRealSamples:
         assert r.platform == "ByteDance Dreamina"
 
     @pytest.mark.parametrize("name", ["higgsfield-gpt-image.jpg", "higgsfield-kling-o1.png"])
-    def test_non_google_provenance_vetoes_a_sparkle_on_texture(self, name: str):
-        # Higgsfield downloads (2026-09-24): a valid OpenAI C2PA and a Kuaishou TC260
-        # label, each scoring 0.53 as a Gemini sparkle on wood texture.
+    def test_higgsfield_wood_grain_rejected_by_sparkle_corner_gate(self, name: str):
+        # Higgsfield downloads (2026-09-24): off-corner low-gradient wood-grain highlights
+        # (7.8x and 10.2x nominal margin) used to clear the white-core rescue at 0.53 and
+        # rely on the non-Google provenance veto; the engine corner gate now rejects them
+        # directly before identify's veto runs.
         r = identify(SAMPLES_DIR / name, check_visible=True, check_invisible=False)
+        assert r.is_ai_generated is True
+        assert not any("Gemini visible" in watermark for watermark in r.watermarks)
+        assert not any("not reported as a Gemini mark" in caveat for caveat in r.caveats)
+
+    def test_non_google_provenance_vetoes_a_sparkle_on_texture(self, tmp_path: Path):
+        # End-to-end non-Google veto through the real GeminiEngine: when a sharp corner
+        # texture/glyph at nominal placement clears GeminiEngine strictly, trusted
+        # non-Google provenance (here Kuaishou Kling TC260) suppresses the Gemini claim
+        # and records the veto caveat.
+        import numpy as np
+        from PIL import Image
+        from PIL.PngImagePlugin import PngInfo
+
+        from remove_ai_watermarks.gemini_engine import GeminiEngine, WatermarkSize, get_watermark_config
+
+        size = 256
+        engine = GeminiEngine()
+        config = get_watermark_config(size, size)
+        x, y = config.get_position(size, size)
+        alpha = engine.get_alpha_map(WatermarkSize.SMALL)[:, :, None]
+        canvas = np.full((size, size, 3), 60, dtype=np.float32)
+        h, w = alpha.shape[:2]
+        canvas[y : y + h, x : x + w] = alpha * 235.0 + (1.0 - alpha) * canvas[y : y + h, x : x + w]
+        png_info = PngInfo()
+        png_info.add_text("AIGC", json.dumps({"Label": "1", "ContentProducer": "001191110108335469089C10100"}))
+        path = tmp_path / "kling_corner_glint.png"
+        Image.fromarray(np.clip(canvas, 0, 255).astype(np.uint8)).save(path, pnginfo=png_info)
+
+        r = identify(path, check_visible=True, check_invisible=False)
         assert r.is_ai_generated is True
         assert not any("Gemini visible" in watermark for watermark in r.watermarks)
         assert any("not reported as a Gemini mark" in caveat for caveat in r.caveats)
@@ -1672,6 +1703,112 @@ class TestIdentifySoftBinding:
         assert watermark_id in soft_binding.detail
         assert any(signal.name == "invismark" for signal in report.signals)
 
+    def test_invismark_asserts_ai_and_microsoft_platform_on_store_and_raw_fallback(self, tmp_path: Path):
+        store_record = {
+            "c2pa_store": {
+                "active_manifest": "paint",
+                "manifests": {
+                    "paint": {
+                        "assertions": [
+                            {
+                                "label": "c2pa.soft-binding",
+                                "data": {
+                                    "alg": "com.microsoft.invismark.1",
+                                    "blocks": [{"scope": "the entire image", "value": "uuid-1"}],
+                                },
+                            }
+                        ]
+                    }
+                },
+            }
+        }
+        store_report = identify_from_evidence(evidence_from_metadata_record(store_record, path=tmp_path / "paint.png"))
+        assert store_report.is_ai_generated is True
+        assert store_report.ai_from_metadata is True
+        assert store_report.platform == "Microsoft (Copilot / Designer)"
+        assert any(signal.name == "invismark" for signal in store_report.signals)
+
+        fallback_path = tmp_path / "fallback.jpg"
+        fallback_path.write_bytes(b"\xff\xd8\xff\xe1 c2pa jumb com.microsoft.invismark.1 \xff\xd9")
+        fallback_report = identify(fallback_path, check_visible=False, check_invisible=False)
+        assert fallback_report.is_ai_generated is True
+        assert fallback_report.ai_from_metadata is True
+        assert fallback_report.platform == "Microsoft (Copilot / Designer)"
+        assert any(signal.name == "invismark" for signal in fallback_report.signals)
+
+    def test_invismark_participates_in_integrity_clashes_as_c2pa_manifest_source(self):
+        # Multi-actor Microsoft Designer wrapping OpenAI in one C2PA manifest does not clash.
+        assert (
+            _integrity_clashes(
+                {"c2pa": "OpenAI", "invismark": "Microsoft"},
+                "Microsoft (Copilot / Designer)",
+                camera_has_ai_marker=False,
+            )
+            == []
+        )
+        # Independent external stamp (EXIF generator) naming Ideogram clashes with InvisMark.
+        clashes = _integrity_clashes(
+            {"invismark": "Microsoft", "exif_generator": "Ideogram"},
+            "Microsoft (Copilot / Designer)",
+            camera_has_ai_marker=False,
+        )
+        assert len(clashes) == 1
+        assert "Microsoft" in clashes[0]
+        assert "Ideogram" in clashes[0]
+
+    def test_removal_hints_include_c2pa_identity_ai_and_fallback_soft_binding_signals(self, tmp_path: Path):
+        from remove_ai_watermarks._internal.c2pa import c2pa_info_has_removal_hint
+        from remove_ai_watermarks.identify import report_has_removal_hint
+
+        assert c2pa_info_has_removal_hint({"c2pa_identity_ai": True}) is True
+
+        fallback_path = tmp_path / "broken-invismark.jpg"
+        fallback_path.write_bytes(b"\xff\xd8\xff\xe1 c2pa jumb com.microsoft.invismark.1 \xff\xd9")
+        invalid_info = {
+            "has_c2pa": True,
+            "soft_binding": "Microsoft InvisMark",
+            "soft_binding_algorithm": "com.microsoft.invismark.1",
+            "c2pa_validation_source": "reader",
+            "c2pa_integrity": "invalid",
+            "c2pa_signature": "valid",
+            "c2pa_signer_validity": "valid",
+        }
+        evidence = _evidence(fallback_path, invalid_info, fallback_path.read_bytes())
+        report = identify_from_evidence(evidence)
+        assert report.is_ai_generated is None
+        assert report_has_removal_hint(report, {}) is True
+
+    def test_c2pa_soft_binding_corroborates_trustmark_variant_q_and_c(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from PIL import Image
+
+        from remove_ai_watermarks import trustmark_detector
+
+        path = tmp_path / "trustmark-q.jpg"
+        Image.new("RGB", (32, 32)).save(path, "JPEG")
+        data = path.read_bytes()
+        segment = _jpeg_segment(0xEB, b"c2pa jumb com.adobe.trustmark.Q")
+        path.write_bytes(data[:2] + segment + data[2:])
+
+        called_variants: list[str] = []
+
+        def fake_detect(_path: Path, *, variant: str = "P") -> str | None:
+            called_variants.append(variant)
+            if variant == "Q":
+                return "Adobe TrustMark (variant Q, schema 1)"
+            return None
+
+        monkeypatch.setattr(trustmark_detector, "detect_trustmark", fake_detect)
+
+        report = identify(path, check_visible=False, check_invisible=True)
+
+        assert called_variants == ["P", "Q"]
+        assert any(
+            signal.name == "trustmark" and signal.detail == "Adobe TrustMark (variant Q, schema 1)"
+            for signal in report.signals
+        )
+
 
 class TestIdentifyIptcAi:
     """IPTC 2025.1 AISystemUsed drives an AI verdict + platform attribution."""
@@ -2439,3 +2576,604 @@ class TestGooglePhotosSynthIdScope:
 
         assert any("SynthID" in mark for mark in report.watermarks)
         assert not any("Google Photos AI edit" in caveat for caveat in report.caveats)
+
+
+class TestSignalDiscovery20261027Gaps:
+    def test_active_claim_generator_precedes_mixed_certificate_issuers_and_keeps_sparkle(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        path = Path(__file__).resolve().parents[1] / "data/calibration/gemini/gemini_black_2048.png"
+        monkeypatch.setattr(
+            "remove_ai_watermarks.identify.extract_c2pa_info",
+            lambda _path: {
+                "has_c2pa": True,
+                "issuer": "Google LLC, OpenAI",
+                "claim_generator": "Google C2PA Core Generator Library",
+                "ai_tool": "GPT-4o",
+                "source_type": "compositeWithTrainedAlgorithmicMedia (AI-enhanced)",
+                "ai_source_kind": "enhanced",
+                "c2pa_validation_source": "reader",
+                "c2pa_validation_state": "Valid",
+                "c2pa_integrity": "valid",
+                "c2pa_signature": "valid",
+                "c2pa_signer_trust": "trusted",
+                "c2pa_signer_validity": "valid",
+            },
+        )
+
+        report = identify(path, check_visible=True, check_invisible=False)
+
+        assert report.is_ai_generated is True
+        assert report.platform == "Google (Gemini / Imagen)"
+        assert any("Google Gemini visible watermark" in watermark for watermark in report.watermarks)
+        assert not any("not reported as a Gemini mark" in caveat for caveat in report.caveats)
+
+    def test_neutral_c2pa_signer_is_overridden_by_detected_visible_mark(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        from PIL import Image
+
+        path = tmp_path / "sparkle_only.png"
+        Image.new("RGB", (64, 64)).save(path)
+        monkeypatch.setattr("remove_ai_watermarks.identify._visible_sparkle", lambda *_a, **_kw: 0.72)
+        monkeypatch.setattr("remove_ai_watermarks.identify._visible_text_marks", lambda *_a, **_kw: [])
+        monkeypatch.setattr(
+            "remove_ai_watermarks.identify.extract_c2pa_info",
+            lambda _path: {
+                "has_c2pa": True,
+                "issuer": "Google LLC",
+                "claim_generator": "Google C2PA Core Generator Library",
+                "actions": "edited",
+                "c2pa_validation_source": "reader",
+                "c2pa_validation_state": "Valid",
+                "c2pa_integrity": "valid",
+                "c2pa_signature": "valid",
+                "c2pa_signer_trust": "trusted",
+                "c2pa_signer_validity": "valid",
+            },
+        )
+
+        report = identify(path, check_visible=True, check_invisible=False)
+
+        assert report.is_ai_generated is True
+        assert report.platform == "Google Gemini family (visible sparkle detected)"
+        assert any("Google Gemini visible watermark" in watermark for watermark in report.watermarks)
+
+    def test_tiktok_ad_creative_toolbox_manifest_store_extracts_ai_tool(self):
+        store = {
+            "active_manifest": "m1",
+            "manifests": {
+                "m1": {
+                    "claim_generator_info": [{"name": "TIKTOK AD Creative Toolbox"}],
+                    "signature_info": {"issuer": "TikTok"},
+                }
+            },
+        }
+        info = c2pa_info_from_manifest_store(store)
+        assert info.get("ai_tool") == "TikTok Ad Creative Toolbox"
+
+    @pytest.mark.parametrize(
+        ("info", "expected_platform"),
+        [
+            (
+                {
+                    "has_c2pa": True,
+                    "issuer": "SPRING (SG) PTE. LTD.",
+                    "claim_generator": "Dola",
+                    "source_type": "trainedAlgorithmicMedia (AI-generated)",
+                    "ai_source_kind": "generated",
+                },
+                "ByteDance Dola",
+            ),
+            (
+                {
+                    "has_c2pa": True,
+                    "issuer": "SPRING (SG) PTE. LTD., BytePlus (ByteDance)",
+                    "claim_generator": "c2pa-rs",
+                    "ai_tool": "Dola",
+                    "source_type": "trainedAlgorithmicMedia (AI-generated)",
+                    "ai_source_kind": "generated",
+                },
+                "ByteDance Dola",
+            ),
+            (
+                {
+                    "has_c2pa": True,
+                    "issuer": "Sync Labs",
+                    "claim_generator": "Sync Labs sync-3",
+                    "source_type": "compositeWithTrainedAlgorithmicMedia (AI-enhanced)",
+                    "ai_source_kind": "enhanced",
+                },
+                "Sync Labs",
+            ),
+            (
+                {
+                    "has_c2pa": True,
+                    "issuer": "PixelBin.io",
+                    "claim_generator": "PixelBin.io",
+                    "source_type": "compositeWithTrainedAlgorithmicMedia (AI-enhanced)",
+                    "ai_source_kind": "enhanced",
+                },
+                "PixelBin.io",
+            ),
+            (
+                {
+                    "has_c2pa": True,
+                    "issuer": "TikTok",
+                    "claim_generator": "c2patool",
+                    "ai_tool": "TikTok Ad Creative Toolbox",
+                    "source_type": "trainedAlgorithmicMedia (AI-generated)",
+                    "ai_source_kind": "generated",
+                },
+                "TikTok Ad Creative Toolbox",
+            ),
+            (
+                {
+                    "has_c2pa": True,
+                    "issuer": "ByteDance",
+                    "claim_generator": "ByteDance Media Transcode Service",
+                    "ai_tool": "Pippit",
+                    "c2pa_identity_ai": True,
+                },
+                "ByteDance Pippit AI",
+            ),
+        ],
+    )
+    def test_dola_sync_labs_pixelbin_and_tiktok_c2pa_attribution(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        info: dict[str, object],
+        expected_platform: str,
+    ):
+        from PIL import Image
+
+        path = tmp_path / "sample.png"
+        Image.new("RGB", (32, 32)).save(path)
+        monkeypatch.setattr("remove_ai_watermarks.identify.extract_c2pa_info", lambda _path: dict(info))
+
+        report = identify(path, check_visible=False, check_invisible=False)
+
+        assert report.is_ai_generated is True
+        assert report.platform == expected_platform
+
+    @pytest.mark.parametrize(
+        ("producer", "expected_platform"),
+        [
+            ("00119111010856365494821N858", "Tencent WorkBuddy"),
+            ("00119144030071526726XG00000", "Tencent Yuanbao"),
+            ("001191440101327598294H00000", "Tencent Yuanbao"),
+            ("001191350200737895515300000", "Meitu"),
+            ("001191441900557262083U10400", "vivo"),
+            ("001191110108596084056A10000", "Xiaomi"),
+        ],
+    )
+    def test_new_tc260_producers_attribute_platform(
+        self,
+        tmp_path: Path,
+        producer: str,
+        expected_platform: str,
+    ):
+        from PIL import Image
+        from PIL.PngImagePlugin import PngInfo
+
+        path = tmp_path / "tc260.png"
+        png_info = PngInfo()
+        png_info.add_text("AIGC", json.dumps({"Label": "1", "ContentProducer": producer}))
+        Image.new("RGB", (64, 64)).save(path, pnginfo=png_info)
+
+        report = identify(path, check_visible=False, check_invisible=False)
+
+        assert report.is_ai_generated is True
+        assert report.platform == expected_platform
+
+    def test_xiaomi_tc260_provenance_vetoes_false_gemini_sparkle(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        from PIL import Image
+        from PIL.PngImagePlugin import PngInfo
+
+        path = tmp_path / "xiaomi_tc260.png"
+        png_info = PngInfo()
+        png_info.add_text("AIGC", json.dumps({"Label": "1", "ContentProducer": "001191110108596084056A10000"}))
+        Image.new("RGB", (64, 64)).save(path, pnginfo=png_info)
+        monkeypatch.setattr("remove_ai_watermarks.identify._visible_sparkle", lambda *_a, **_kw: 0.62)
+
+        report = identify(path, check_visible=True, check_invisible=False)
+
+        assert report.is_ai_generated is True
+        assert report.platform == "Xiaomi"
+        assert not any("Google Gemini visible watermark" in watermark for watermark in report.watermarks)
+        assert any("not reported as a Gemini mark" in caveat for caveat in report.caveats)
+
+    def test_gpt_image_2_xmp_creatortool_maps_to_openai_vendor(self, tmp_path: Path):
+        from PIL import Image
+        from PIL.PngImagePlugin import PngInfo
+
+        path = tmp_path / "gpt_image_2.png"
+        png_info = PngInfo()
+        png_info.add_itxt(
+            "XML:com.adobe.xmp",
+            "<x:xmpmeta><xmp:CreatorTool>OpenAI GPT Image 2</xmp:CreatorTool></x:xmpmeta>",
+            zip=True,
+        )
+        Image.new("RGB", (48, 48)).save(path, pnginfo=png_info)
+
+        report = identify(path, check_visible=False, check_invisible=False)
+
+        assert report.is_ai_generated is True
+        assert report.platform == "OpenAI GPT Image 2 (embedded generator tag)"
+        assert _vendor_of("GPT Image 2") == "OpenAI"
+
+    @pytest.mark.parametrize(
+        ("credit", "expected_platform"),
+        [
+            ("Apple Photos Generative Edit: Clean Up", "Apple Photos (Clean Up AI edit)"),
+            ("Apple Image Playground", "Apple Image Playground"),
+        ],
+    )
+    def test_standalone_apple_credit_without_digital_source_type_attributes_platform(
+        self,
+        tmp_path: Path,
+        credit: str,
+        expected_platform: str,
+    ):
+        from PIL import Image
+
+        from remove_ai_watermarks.identify import identify_metadata_record
+        from remove_ai_watermarks.metadata_record import collect_metadata_record
+
+        base_jpg = tmp_path / "base.jpg"
+        Image.new("RGB", (48, 48), (90, 100, 110)).save(base_jpg, format="JPEG")
+        raw_jpg = base_jpg.read_bytes()
+        xmp_payload = (
+            b"http://ns.adobe.com/xap/1.0/\x00" + f'<x:xmpmeta photoshop:Credit="{credit}"></x:xmpmeta>'.encode()
+        )
+        app1_seg = _jpeg_segment(0xE1, xmp_payload)
+        path = tmp_path / "apple_credit.jpg"
+        path.write_bytes(raw_jpg[:2] + app1_seg + raw_jpg[2:])
+
+        report = identify(path, check_visible=False, check_invisible=False)
+        record_report = identify_metadata_record(collect_metadata_record(path), path=path)
+
+        assert report.is_ai_generated is True
+        assert report.platform == expected_platform
+        assert record_report.is_ai_generated is True
+        assert record_report.platform == expected_platform
+
+    @pytest.mark.parametrize(
+        ("claim_generator", "issuer", "expected_platform"),
+        [
+            ("Topaz Labs", "Topaz Labs", "Topaz Labs"),
+            ("PhotoDirector 365", "CyberLink Corp.", "CyberLink PhotoDirector"),
+        ],
+    )
+    def test_topaz_and_photodirector_c2pa_attribute_only_when_ai_source_present(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        claim_generator: str,
+        issuer: str,
+        expected_platform: str,
+    ):
+        from PIL import Image
+
+        path = tmp_path / "edited.png"
+        Image.new("RGB", (48, 48)).save(path)
+
+        ai_info = {
+            "c2pa_manifest": "present",
+            "claim_generator": claim_generator,
+            "issuer": issuer,
+            "ai_source": "compositeWithTrainedAlgorithmicMedia",
+            "ai_source_kind": "enhanced",
+            "c2pa_validation_source": "c2pa-python",
+            "c2pa_validation_state": "Valid",
+            "c2pa_integrity": "valid",
+            "c2pa_signature": "valid",
+            "c2pa_signer_trust": "trusted",
+            "c2pa_signer_validity": "valid",
+        }
+        monkeypatch.setattr("remove_ai_watermarks.identify.extract_c2pa_info", lambda _p: dict(ai_info))
+        ai_report = identify(path, check_visible=False, check_invisible=False)
+        assert ai_report.is_ai_generated is True
+        assert ai_report.platform == expected_platform
+        assert ai_report.ai_source_kind == "enhanced"
+
+        non_ai_info = {k: v for k, v in ai_info.items() if k not in {"ai_source", "ai_source_kind"}}
+        monkeypatch.setattr("remove_ai_watermarks.identify.extract_c2pa_info", lambda _p: dict(non_ai_info))
+        non_ai_report = identify(path, check_visible=False, check_invisible=False)
+        assert non_ai_report.is_ai_generated is None
+
+
+class TestNov2026CorpusProvenanceAdditions:
+    """Regressions for C2PA signers, ImageMagick raw APP11 PNG profiles, and TC260 codes."""
+
+    @staticmethod
+    def _ev(
+        path: Path,
+        c2pa_info: dict[str, object],
+        *,
+        scan: bytes = b"c2pa",
+        aigc_label: dict[str, str] | None = None,
+    ):
+        from remove_ai_watermarks.identify import ProvenanceEvidence
+
+        return ProvenanceEvidence(
+            path=path,
+            c2pa_info=c2pa_info,
+            ai_metadata={k: str(v) for k, v in c2pa_info.items()},
+            scan=scan,
+            iptc_ai_system=None,
+            aigc_label=aigc_label,
+            exif_generator=None,
+            xai_signature=False,
+            huggingface_job=None,
+            samsung_genai=None,
+        )
+
+    def test_pruna_ai_and_kling_c2pa_assert_ai_and_attribute_platforms(self, tmp_path: Path):
+        from PIL import Image
+
+        from remove_ai_watermarks._internal.c2pa import c2pa_info_from_manifest_store
+        from remove_ai_watermarks.api import _provenance_from_report
+        from remove_ai_watermarks.identify import identify_from_evidence
+
+        path = tmp_path / "gen.png"
+        Image.new("RGB", (32, 32)).save(path)
+
+        pruna_store = {
+            "active_manifest": "urn:c2pa:1",
+            "manifests": {
+                "urn:c2pa:1": {
+                    "claim_generator_info": [{"name": "Pruna AI"}],
+                    "signature_info": {"issuer": "Pruna AI", "common_name": "Pruna AI C2PA"},
+                    "assertions": [{"label": "c2pa.actions.v2", "data": {"actions": [{"action": "c2pa.created"}]}}],
+                }
+            },
+            "validation_state": "Valid",
+            "validation_results": {
+                "activeManifest": {
+                    "success": [{"code": "claimSignature.validated"}, {"code": "assertion.dataHash.match"}],
+                    "informational": [],
+                    "failure": [],
+                }
+            },
+        }
+        pruna_info = c2pa_info_from_manifest_store(pruna_store)
+        pruna_rep = identify_from_evidence(self._ev(path, pruna_info))
+        assert pruna_rep.is_ai_generated is True
+        assert pruna_rep.platform == "Pruna AI"
+
+        kling_store = {
+            "active_manifest": "urn:c2pa:kling",
+            "manifests": {
+                "urn:c2pa:kling": {
+                    "claim_generator_info": [{"name": "ks-c2pa-service", "version": "0.1.0"}],
+                    "signature_info": {"issuer": "Kling AI", "common_name": "Kling AI C2PA Claim Signing"},
+                    "assertions": [
+                        {
+                            "label": "c2pa.actions.v2",
+                            "data": {
+                                "actions": [
+                                    {
+                                        "action": "c2pa.created",
+                                        "digitalSourceType": "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                }
+            },
+            "validation_state": "Valid",
+            "validation_results": {
+                "activeManifest": {
+                    "success": [{"code": "claimSignature.validated"}, {"code": "assertion.dataHash.match"}],
+                    "informational": [],
+                    "failure": [],
+                }
+            },
+        }
+        kling_info = c2pa_info_from_manifest_store(kling_store)
+        kling_aigc = {"Label": "1", "ContentProducer": "001191110108MAKBA45N9M10001"}
+        kling_rep = identify_from_evidence(self._ev(path, kling_info, aigc_label=kling_aigc))
+        assert kling_rep.is_ai_generated is True
+        assert kling_rep.platform == "Kuaishou Kling AI"
+        assert kling_rep.integrity_clashes == []
+        assert "kling" in _provenance_from_report(kling_rep, path)
+
+    @pytest.mark.parametrize(
+        ("issuer", "common_name", "generator_name", "expected_platform"),
+        [
+            ("CyberLink", "CyberLink Content Signing", "PhotoDirector", "CyberLink PhotoDirector"),
+            ("AUTOENHANCE.AI LTD", "Autoenhance.ai", "Autoenhance.ai", "Autoenhance.ai"),
+            ("vivo Mobile Communication Co., Ltd.", "vivo Albums", "vivo Albums", "vivo"),
+            ("Pixelcut, Inc.", "Pixelcut Content Credentials", "Pixelcut", "Pixelcut"),
+        ],
+    )
+    def test_real_store_neutral_signers_attribute_on_ai_and_stay_unknown_without_ai(
+        self,
+        tmp_path: Path,
+        issuer: str,
+        common_name: str,
+        generator_name: str,
+        expected_platform: str,
+    ):
+        from PIL import Image
+
+        from remove_ai_watermarks._internal.c2pa import c2pa_info_from_manifest_store
+        from remove_ai_watermarks.identify import identify_from_evidence
+
+        path = tmp_path / "neutral.jpg"
+        Image.new("RGB", (32, 32)).save(path, format="JPEG")
+
+        def build_store(source_type: str | None) -> dict[str, object]:
+            action: dict[str, object] = {"action": "c2pa.edited"}
+            if source_type is not None:
+                action["digitalSourceType"] = f"http://cv.iptc.org/newscodes/digitalsourcetype/{source_type}"
+            return {
+                "active_manifest": "urn:c2pa:edit",
+                "manifests": {
+                    "urn:c2pa:edit": {
+                        "claim_generator_info": [{"name": generator_name, "version": "1.0"}],
+                        "signature_info": {"issuer": issuer, "common_name": common_name},
+                        "assertions": [{"label": "c2pa.actions.v2", "data": {"actions": [action]}}],
+                    }
+                },
+                "validation_state": "Valid",
+                "validation_results": {
+                    "activeManifest": {
+                        "success": [{"code": "claimSignature.validated"}, {"code": "assertion.dataHash.match"}],
+                        "informational": [],
+                        "failure": [],
+                    }
+                },
+            }
+
+        ai_info = c2pa_info_from_manifest_store(build_store("compositeWithTrainedAlgorithmicMedia"))
+        ai_rep = identify_from_evidence(self._ev(path, ai_info))
+        assert ai_rep.is_ai_generated is True
+        assert ai_rep.platform == expected_platform
+        assert ai_rep.ai_source_kind == "enhanced"
+
+        non_ai_info = c2pa_info_from_manifest_store(build_store("algorithmicallyEnhanced"))
+        non_ai_rep = identify_from_evidence(self._ev(path, non_ai_info))
+        assert non_ai_rep.is_ai_generated is None
+
+    def test_vivo_camera_capture_remains_camera_provenance_after_vivo_vendor_addition(self, tmp_path: Path):
+        from PIL import Image
+
+        from remove_ai_watermarks._internal.c2pa import c2pa_info_from_manifest_store
+        from remove_ai_watermarks.identify import identify_from_evidence
+
+        path = tmp_path / "vivo_cam.jpg"
+        Image.new("RGB", (32, 32)).save(path, format="JPEG")
+        store = {
+            "active_manifest": "urn:c2pa:cam",
+            "manifests": {
+                "urn:c2pa:cam": {
+                    "claim_generator_info": [{"name": "vivo Camera"}],
+                    "signature_info": {"issuer": "vivo Mobile Communication Co., Ltd.", "common_name": "vivo X300 Pro"},
+                    "assertions": [
+                        {
+                            "label": "c2pa.actions.v2",
+                            "data": {
+                                "actions": [
+                                    {
+                                        "action": "c2pa.created",
+                                        "digitalSourceType": "http://cv.iptc.org/newscodes/digitalsourcetype/computationalCapture",
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                }
+            },
+            "validation_state": "Valid",
+            "validation_results": {
+                "activeManifest": {
+                    "success": [{"code": "claimSignature.validated"}, {"code": "assertion.dataHash.match"}],
+                    "informational": [],
+                    "failure": [],
+                }
+            },
+        }
+        info = c2pa_info_from_manifest_store(store)
+        rep = identify_from_evidence(self._ev(path, info, scan=b"jumb c2pa vivo Camera"))
+        assert rep.is_ai_generated is None
+        assert rep.platform == "vivo (camera, C2PA capture)"
+
+    def test_imagemagick_raw_profile_type_app11_png_recovers_c2pa_and_record_parity(self, tmp_path: Path):
+        from PIL import Image
+        from PIL.PngImagePlugin import PngInfo
+
+        from remove_ai_watermarks.identify import has_invisible_target, identify_metadata_record
+        from remove_ai_watermarks.metadata import has_ai_metadata, strip_and_verify
+        from remove_ai_watermarks.metadata_record import collect_metadata_record
+
+        jumbf = (
+            b"\x00\x00\x00\x54jumb\x00\x00\x00\x1cjumdc2pa\x00\x11\x00\x10\x80\x00\x00\xaa\x00\x38\x9b\x71"
+            b"Google LLC trainedAlgorithmicMedia c2pa.watermarked"
+        )
+        app11_payload = b"JP\x00\x01\x00\x00\x00\x01" + len(jumbf).to_bytes(8, "big") + jumbf
+        hex_lines = "\n".join(app11_payload.hex()[i : i + 72] for i in range(0, len(app11_payload.hex()), 72))
+        profile_text = f"\napp11\n{len(app11_payload):8d}\n{hex_lines}\n"
+
+        pnginfo = PngInfo()
+        pnginfo.add_text("Raw profile type app11", profile_text, zip=True)
+        path = tmp_path / "imagemagick_c2pa.png"
+        Image.new("RGB", (48, 48), (80, 120, 160)).save(path, pnginfo=pnginfo)
+
+        rep = identify(path, check_visible=False, check_invisible=False)
+        rec_rep = identify_metadata_record(collect_metadata_record(path), path=path)
+        assert rep.is_ai_generated is True
+        assert rep.platform == "Google (Gemini / Imagen)"
+        assert any("SynthID" in w for w in rep.watermarks)
+        assert has_invisible_target(path) is True
+        assert has_ai_metadata(path) is True
+        assert rec_rep.to_dict() == rep.to_dict()
+
+        cleaned, remaining = strip_and_verify(path, tmp_path / "cleaned.png")
+        assert remaining == {}
+        assert has_ai_metadata(cleaned) is False
+        assert identify(cleaned, check_visible=False, check_invisible=False).is_ai_generated is None
+
+    @pytest.mark.parametrize(
+        ("producer_code", "expected_platform"),
+        [
+            ("001191310115MAEA70M85H00000", "Apple Intelligence"),
+            ("001191110000625911349W00001", "Samsung"),
+            ("001191320114777023172000000", "Huawei"),
+            ("001191440300080768342L10035", "OnePlus"),
+            ("ONEPLUS", "OnePlus"),
+            ("001191110108MAKBA45N9M10001", "Kuaishou Kling AI"),
+        ],
+    )
+    def test_verified_tc260_producer_codes_attribute_platforms(
+        self,
+        tmp_path: Path,
+        producer_code: str,
+        expected_platform: str,
+    ):
+        from PIL import Image
+        from PIL.PngImagePlugin import PngInfo
+
+        pnginfo = PngInfo()
+        pnginfo.add_text("AIGC", f'{{"Label":"1","ContentProducer":"{producer_code}"}}')
+        path = tmp_path / "tc260.png"
+        Image.new("RGB", (32, 32)).save(path, pnginfo=pnginfo)
+
+        rep = identify(path, check_visible=False, check_invisible=False)
+        assert rep.is_ai_generated is True
+        assert rep.platform == expected_platform
+
+    def test_apple_tc260_allows_specific_apple_credit_refinement_without_clash(self, tmp_path: Path):
+        from PIL import Image
+
+        base = tmp_path / "base.jpg"
+        Image.new("RGB", (32, 32)).save(base, format="JPEG")
+        raw = base.read_bytes()
+        xmp = (
+            b"http://ns.adobe.com/xap/1.0/\x00"
+            b'<x:xmpmeta xmlns:TC260="http://www.tc260.org.cn/ns/AIGC/1.0/" '
+            b'photoshop:Credit="Apple Photos Generative Edit: Clean Up" '
+            b'TC260:AIGC="{&quot;Label&quot;:&quot;1&quot;,&quot;ContentProducer&quot;:&quot;001191310115MAEA70M85H00000&quot;}"/>'
+        )
+        path = tmp_path / "apple_cn.jpg"
+        path.write_bytes(raw[:2] + _jpeg_segment(0xE1, xmp) + raw[2:])
+
+        rep = identify(path, check_visible=False, check_invisible=False)
+        assert rep.is_ai_generated is True
+        assert rep.platform == "Apple Photos (Clean Up AI edit)"
+        assert rep.integrity_clashes == []
+
+    def test_workbuddy_tc260_attributes_video_platform(self):
+        from remove_ai_watermarks.video import _tc260_video_platform
+
+        assert _tc260_video_platform("911101085636549482") == "Tencent WorkBuddy"

@@ -43,9 +43,9 @@ The expected sequence:
 
 1. update the version sources and lock file;
 2. run the complete project gate;
-3. commit the release change;
-4. create an annotated `vX.Y.Z` tag;
-5. push the commit and tag;
+3. commit and push the release change;
+4. wait for required CI to pass on that exact commit;
+5. create an annotated `vX.Y.Z` tag on the verified commit and push the tag;
 6. publish the GitHub Release.
 
 `.github/workflows/publish.yml` then:
@@ -59,16 +59,21 @@ PyPI API token from the repository.
 
 ## Post-release distribution
 
-`.github/workflows/distribute.yml` runs on the same published-release event. It
-waits for the matching source distribution to appear on PyPI, then:
+`.github/workflows/distribute.yml` triggers via `workflow_run` once
+`Publish to PyPI` succeeds, reading the `published-release-*` identity artifact
+uploaded by `publish.yml` (so model-freeze prereleases skip cleanly and runners
+never poll while `publish.yml` is still building). It confirms the matching
+source distribution appears in both PyPI indexes, then:
 
-- updates the Homebrew tap formula URL and SHA-256;
+- synchronizes the Homebrew tap formula URL, SHA-256, and all published extras
+  through the tap's `scripts/sync_remove_ai_watermarks.py`; a new artifact resets
+  the formula revision, while redistributing the same artifact preserves it;
 - bumps the Hugging Face Space pin and factory-rebuilds the demo on that pin;
 - synchronizes, tests, versions, and publishes the ComfyUI nodes.
 
 Upgrading the Hugging Face Space is dispatched from `distribute.yml`: it runs
 `pin-library.yml` in `wiltodelta/raiw-hf-space`, which bumps
-`remove-ai-watermarks[visible,heif]` in `pyproject.toml`, refreshes `uv.lock`,
+`remove-ai-watermarks[all,text-draft]` in `pyproject.toml`, refreshes `uv.lock`,
 and pushes. That repository's `sync-to-hf.yml` then mirrors the files onto the
 Space. `distribute.yml` waits for the Hub `requirements.txt` pin to match,
 then factory-rebuilds. The `RAIW_HF_SPACE_TOKEN` repository secret is a
@@ -78,32 +83,51 @@ factory rebuild runs, which reinstalls whatever version is already pinned.
 The Space repo's callback smoke tests still run on every push; they are the
 scenario check for the demo surface.
 
-The Hugging Face **model** `wiltodelta/raiw-photo-classify` is not part of that
-release fan-out. It holds the photo-classify freeze weights. The library extra
-`classify` downloads that snapshot on first use, or reads
-`RAIW_CLASSIFY_WEIGHTS`. Update the Hub repo only with
-`.github/workflows/publish-photo-classify-hf.yml` (`workflow_dispatch`,
-type `publish`). Full mode downloads the four weight files from the GitHub
-Release tag `photo-classify-freeze-2026-08-31` (or the tag you pass), exports
-the static FP32 vision-only ONNX graph from `clip-l-ft.pt`, and uploads all five
-files with the card in `docs/photo-classify-hf/`. Card mode updates
-the README, `operating-point.json`, and the receipt-gate head staged from
-the package assets; freeze weights are untouched. A library version bump
-alone does not upload new heads -- bump the pinned Hub revision when a new
-head must reach installed clients. Pin a Hub revision in production so a
-later freeze cannot silently change installed clients.
+The **source-pipeline classifier** (`wiltodelta/raiw-source-classify` on both
+Hugging Face Hub and GitHub) and its companion 20-model open benchmark Space
+`wiltodelta/ai-image-detector-leaderboard` are not part of the package release
+fan-out. They are published automatically together with
+`.github/workflows/publish-source-classify-hf.yml` whenever a push to `main`
+changes `docs/source-classify-hf/**` or the publisher workflow/scripts (and on
+manual `workflow_dispatch`). The workflow downloads the derivative
+`multi-provider-source-v10.npz` artifact (from `wiltodelta/raiw-source-classify`
+GitHub Releases, a freeze tag in this repository, or Hugging Face Hub), verifies
+its SHA-256, uploads that file plus the tracked `README.md`, `metrics.json`,
+`website-content.json`, `infer.py`, `benchmark.py`, and `demo.ipynb` under
+`docs/source-classify-hf/` and a synthesized `config.json` to Hugging Face
+(while deleting retired Hub model repositories), pushes the lightweight GitHub
+repository tree to `wiltodelta/raiw-source-classify` over SSH using the
+repository-scoped deploy key `RAIW_SOURCE_CLASSIFY_DEPLOY_KEY` (which in turn
+runs `wiltodelta/raiw-source-classify`'s `.github/workflows/sync-release.yml`
+under its own `GITHUB_TOKEN` to ensure the non-prerelease GitHub Release carries
+the SHA-256-verified `.npz` asset, with a daily recovery schedule), verifies the
+live GitHub commit and release digest, and then runs
+`scripts/sync_ai_detector_leaderboard.py` to verify parity against
+`metrics.json` (optionally re-evaluating the 578-image open benchmark on CPU via
+`recompute_leaderboard=true`), synchronize
+`docs/ai-image-detector-leaderboard/` onto the Hugging Face Space
+`wiltodelta/ai-image-detector-leaderboard`, and write an external arena and
+baseline-drift status table (covering the Space, the Hugging Face blog report,
+`aidetectarena.com`, `DFBench/Leaderboard-Image-2025`, and the pinned Hub
+baseline revisions) to the workflow summary. Victor's personal website
+(`wiltodelta/wiltodelta-app`, `/projects/raiw-source-classify/`) polls
+`wiltodelta/raiw-source-classify` via `release-refresh.yml`, imports `README.md`
+("Model architecture" and "Evaluation") and `website-content.json`, and
+redeploys automatically whenever the Hub commit changes; review
+`docs/source-classify-hf/website-content.json` before publishing a model freeze
+that changes supported providers or user-facing behavior (`wiltodelta-app`'s
+`docs/product-updates.md`, "Visitor copy selection" and "What product
+repositories owe the site"). A library version bump alone
+does not upload new weights - bump `WEIGHTS_REVISION` and `GITHUB_WEIGHTS_TAG` in
+`src/remove_ai_watermarks/source_classify.py` when a new model freeze must reach
+installed clients. The private corpus, catalog, paths, hashes, embeddings, and
+feature caches are outside this flow.
 
-The separate `wiltodelta/raiw-source-classify` model is published with
-`.github/workflows/publish-source-classify-hf.yml`. The workflow downloads the
-derivative `multi-provider-source-v3.npz` artifact from the declared GitHub
-model freeze, verifies its SHA-256, and uploads only that file plus the tracked
-card and aggregate metrics under `docs/source-classify-hf/`. The private corpus,
-catalog, paths, hashes, embeddings, and feature caches are outside this flow.
-
-The workflow is manual and requires the model-freeze release tag plus an
-explicit `publish` confirmation. Keep model-freeze GitHub releases marked as
-pre-releases so a model artifact cannot replace the latest package release in
-GitHub's release UI. Package publication and distribution jobs run only for
+Prefer publishing frozen `.npz` releases directly on
+`wiltodelta/raiw-source-classify` (`v8`, `v9`, `v10`, ...); if a model-freeze release
+is still created in `remove-ai-watermarks`, mark it as a pre-release so a model
+artifact cannot replace the latest package release in GitHub's release UI.
+Package publication and distribution jobs run only for
 non-prerelease `v*` tags, so model-only prereleases cannot enter PyPI or the
 package fan-out. A draft release keeps its target commit when published; target
 the commit containing those guards before creating a model-only release, not
@@ -157,7 +181,12 @@ The Agent Skill and Claude plugin live in this repository:
   makes the repository a Claude Code marketplace;
 - [`.codex-plugin/plugin.json`](../.codex-plugin/plugin.json) is the Codex
   plugin manifest, pointing at the same `./skills/` tree, with its icon in
-  [`assets/icon.svg`](../assets/icon.svg).
+  [`assets/icon.svg`](../assets/icon.svg);
+- [`.cursor-plugin/plugin.json`](../.cursor-plugin/plugin.json) is the Cursor
+  plugin manifest, pointing at `./skills/` and [`assets/icon.svg`](../assets/icon.svg);
+- [`gemini-extension.json`](../gemini-extension.json) is the Gemini CLI
+  extension manifest, loading `skills/remove-ai-watermarks/SKILL.md` and the
+  `remove-ai-watermarks mcp` server.
 
 They are not a fifth required release surface. A CLI change that affects
 command routing, extras, exit codes, mark keys, or the intended-use boundary
@@ -218,13 +247,14 @@ submission state and links live in
 [`server.json`](../server.json) lists the PyPI package in the
 [official MCP registry](https://registry.modelcontextprotocol.io/) as
 `io.github.wiltodelta/remove-ai-watermarks`, started as
-`uvx remove-ai-watermarks mcp`. The registry accepts it only after PyPI serves a
+the package with Python 3.12 and the complete public extras before `mcp`. The registry accepts it only after PyPI serves a
 release whose description, the README, carries the `mcp-name:` marker, and
 `tests/test_mcp_server.py` pins `server.json` to the package version. The listing
 is not a release surface that blocks a release.
 
 [`publish-mcp-registry.yml`](../.github/workflows/publish-mcp-registry.yml)
-publishes it on every published GitHub Release, once PyPI serves that version.
+runs via `workflow_run` once `Publish to PyPI` succeeds and lists that release
+from `server.json` at the release tag.
 GitHub OIDC proves ownership of the `io.github.wiltodelta` namespace, so no login
 or secret is stored. To list a version already on PyPI, dispatch the workflow
 with that version; a version the registry already lists is skipped.

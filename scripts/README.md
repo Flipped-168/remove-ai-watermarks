@@ -9,6 +9,16 @@ explicitly names a tracked canonical result.
 
 | Script | Purpose |
 | --- | --- |
+| `benchmark_text_apple.py` | Add an on-device Apple Intelligence baseline on macOS. |
+| `benchmark_text_exact.py` | Verify exact Unicode and serialized-carrier recovery through the API and CLI. |
+| `benchmark_text_exact_peers.py` | Compare exact recovery and clean preservation against pinned open-source sanitizers. |
+| `benchmark_text_kgw_receipts.py` | Score sealed paired trials with a pinned local KGW reference. |
+| `benchmark_text_kgw_sources.py` | Generate and qualify matched local KGW-marked and clean source pairs. |
+| `benchmark_text_local_repair.py` | Generate paired text repair trials through a local endpoint. |
+| `benchmark_text_pairs.py` | Bind one or two blind fidelity reviews and score paired marked and clean trials. |
+| `benchmark_text_reflip.py` | Add a pinned local ReFlip paraphrase or infill baseline. |
+| `benchmark_text_threefry_receipts.py` | Score sealed paired trials and verify Threefry reference and library parity. |
+| `benchmark_text_threefry_sources.py` | Generate and qualify matched local Threefry-marked and clean source pairs. |
 | `corpus_gap_scan.py` | Inventory `identify`, metadata markers, normalized C2PA review fields, unattributed outcomes, errors, and gap candidates over a full or date-bounded corpus. Its schema-versioned checkpoint resumes safely after interruption. |
 | `detection_timing.py` | Record per-method metadata and verdict timings. |
 | `detection_timing_report.py` | Aggregate timing records by method and segment. |
@@ -16,9 +26,11 @@ explicitly names a tracked canonical result.
 | `invisible_quality_audit.py` | Pair originals and invisible-removal outputs for quality review. |
 | `metadata_removal_audit.py` | Check metadata detection/removal parity over a corpus. |
 | `pill_gate_audit.py` | Measure the Jimeng pill detector on the product path. |
+| `media_removal_benchmark.py` | Run the public audio and video removal pipelines over clean controls and marked inputs, binding source and delivered digests to detector verdicts and delivered quality; `--external-outputs-dir` scores other tools' outputs on the same gates. |
+| `provider_oracle_audio_apis.py` | Implement the direct ElevenLabs, Cartesia, and Resemble watermark-detection API adapters for the unified provider-oracle runner. |
 | `provider_oracle_web.py` | Implement isolated Playwright submissions for the unified provider-oracle runner. |
 | `provider_oracle_microsoft.py` | Call Microsoft's Content Provenance API with hash-bound public media and Azure CLI authentication. |
-| `provider_oracles.py` | Plan API-first and drive hash-bound Google, OpenAI, Microsoft, and Meta oracle checks. |
+| `provider_oracles.py` | Plan API-first and drive hash-bound Google, OpenAI, Microsoft, Meta, ElevenLabs, Cartesia, Resemble, and Kling oracle checks. |
 | `real_examples_e2e.py` | Run end-to-end confidence checks over local examples. |
 | `record_parity_audit.py` | Compare record-based and file-based identification. |
 | `resource_ceilings.py` | Measure peak RSS and runtime for fill backends. |
@@ -51,8 +63,8 @@ explicitly names a tracked canonical result.
 | `visible_sheets.py` | Build blinded contact sheets for relaxation candidates. |
 | `watermark_benchmark_cohort.py` | Build the deterministic synthetic DWT-DCT and TrustMark cohort consumed by `watermark_benchmark.py`. |
 | `watermark_benchmark_real_cohort.py` | Build a publication-cleared, provider-paired and content-stratified real-image cohort. |
-| `publish_photo_classify_hf.py` | Upload the photo-classify card and freeze weights to Hugging Face `wiltodelta/raiw-photo-classify`. Manual; the Action `publish-photo-classify-hf.yml` is the write-token path. |
-| `publish_source_classify_hf.py` | Upload the derivative 10-provider source-pipeline model (`multi-provider-source-v3.npz`) and its public card to Hugging Face `wiltodelta/raiw-source-classify`. Manual; the Action `publish-source-classify-hf.yml` is the write-token path. |
+| `publish_source_classify_hf.py` | Upload the derivative 10-provider source-pipeline model (`multi-provider-source-v10.npz`), `config.json`, and public card bundle (`README.md`, `metrics.json`, `website-content.json`, `infer.py`, `benchmark.py`, `demo.ipynb`) to Hugging Face `wiltodelta/raiw-source-classify` and/or sync the standalone GitHub repository and release `wiltodelta/raiw-source-classify` (`--target {hf,github,both}`, `--stage-github-only`). Triggered automatically on `main` pushes by `publish-source-classify-hf.yml`. |
+| `sync_ai_detector_leaderboard.py` | Verify parity with `docs/source-classify-hf/metrics.json`, optionally recompute the 578-image open benchmark row on CPU, synchronize `docs/ai-image-detector-leaderboard/` to Hugging Face Space `wiltodelta/ai-image-detector-leaderboard`, export `AI Detector Arena` and `DFBench Image 2025` submission artifacts, evaluate pinned external suites (`NTIRE 2026`, `OpenFake`, `OmniFake-SET/OOD`, `CommunityForensics-Eval`), and audit external benchmark surfaces for drift. |
 | `verify_engine_selection_fixtures.py` | Verify hashes, dimensions, and prompt pairing in the tracked auto-engine content matrix. |
 
 ## Research and diagnostic prototypes
@@ -90,7 +102,5 @@ running the sync command without `--check` is the explicit snapshot update.
 
 `_plain_console.py` provides plain-text fallbacks for Rich output, and
 `_text_eval.py` contains normalization helpers shared by text-evaluation scripts.
-`hf_publish.py` owns the common authenticated, allowlisted Hugging Face model
-repository upload used by the two model publishers.
 `engine_selection_manifest.py` owns the content-matrix schema and validation
 shared by its integrity check and the real-image benchmark builder.

@@ -194,15 +194,17 @@ Write for every harness and a weaker model, not only Claude Opus:
   CAPABILITY, not presence: it writes a blank PNG with `zlib` and `struct` and
   runs the installed `visible` on it, because exit `2` is a state only a working
   pixel stack reaches. Reporting a found binary as ready is what sent an agent
-  into a missing-cv2 crash on the Homebrew build, which carries no extras. It
+  into a missing-cv2 crash on a legacy metadata-only Homebrew build. It
   also compares the installed release against `MIN_CLI_VERSION`, so a stale CLI
   is named instead of being reported as a broken flag. Video capability is
   checked separately in the installed CLI's Python environment:
   `video_stacks.pixels` reports `ok`, `missing`, or `unknown`, and
   `video_stacks.invisible` reports `installed`, `missing`, or `unknown`.
-  These checks load no weights. An unrecognized launcher leaves video
+  `video_stacks.tools` uses the same statuses for a system FFmpeg/ffprobe pair
+  or the installed offline bundle. The top-level `ffmpeg` flag includes that
+  bundle. These checks extract no binaries and load no weights. An unrecognized launcher leaves video
   guidance unverified rather than inferring readiness from image support;
-- uv, pipx, and pip as installer fallbacks;
+- Homebrew extra flags, with uv, pipx, and pip as installer fallbacks;
 - forward slashes only;
 - no `allowed-tools` (that field is experimental and host-specific).
 
@@ -211,8 +213,9 @@ that names a command, flag or value the previous release lacked. Left behind, it
 CLI is current right before it types an option that build rejects.
 
 Bump `metadata.version` in `SKILL.md` plus `version` in
-`skills/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` and
-`.codex-plugin/plugin.json` when the skill instructions change. That version is independent of the PyPI package
+`skills/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`,
+`.codex-plugin/plugin.json`, `.cursor-plugin/plugin.json` and
+`gemini-extension.json` when the skill instructions change. That version is independent of the PyPI package
 version.
 
 ## Behavior evals

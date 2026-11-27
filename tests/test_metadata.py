@@ -1238,6 +1238,29 @@ class TestRemoveAiExif:
                 },
                 "Aweme",
             ),
+            (
+                {
+                    "data": {
+                        "is_ai_lyric": 0,
+                        "is_use_ai_video_generation": 1,
+                        "is_use_vc_sing_clone": 1,
+                        "is_use_voice_clone": "0",
+                        "product": "vicut",
+                    },
+                    "source_platform": "desktop",
+                    "source_type": "vicut",
+                },
+                "CapCut AI",
+            ),
+            (
+                {
+                    "data": {
+                        "is_use_voice_clone": "1",
+                        "product": "lv",
+                    },
+                },
+                "CapCut AI",
+            ),
             ({"data": {"aigc_info": {"aigc_label_type": 1}}}, "AIGC disclosure"),
             ({"data": {"aigc_info": {"aigc_label_type": 2}}}, "AIGC disclosure"),
         ],
@@ -1264,6 +1287,25 @@ class TestRemoveAiExif:
             {"data": {"product": "aweme"}},
             {"data": {"product": "retouch"}},
             {"data": {"product": "lv", "exportType": "image_export"}},
+            {
+                "data": {
+                    "editType": "default",
+                    "is_ai_lyric": 0,
+                    "is_aimusic_mv": 0,
+                    "is_use_ai_image_generation": 0,
+                    "is_use_ai_video_generation": 0,
+                    "is_use_aimusic_bgm": 0,
+                    "is_use_aimusic_vocal": 0,
+                    "is_use_jichuang_mode_in_ai_writer": 0,
+                    "is_use_relight": 1,
+                    "is_use_vc_sing_clone": 1,
+                    "is_use_voice_clone": "0",
+                    "product": "vicut",
+                },
+                "source_platform": "desktop",
+                "source_type": "vicut",
+            },
+            {"data": {"product": "vicut", "is_use_voice_clone": 10}},
             {"data": {"aigc_info": {"aigc_label_type": 0}}},
             {"data": {"aigc_info": {"aigc_label_type": 9}}},
             {"data": {"aigc_info": {"aigc_label_type": 10}}},
@@ -2500,12 +2542,22 @@ class TestContainerRouting:
                 after.seek(index)
                 assert after.convert("RGB").tobytes() == before.convert("RGB").tobytes()
 
-    def test_tiff_strip_is_refused_instead_of_rewritten_as_png(self, tmp_path: Path):
+    def test_tiff_strip_preserves_tiff_container_instead_of_rewriting_as_png(self, tmp_path: Path):
         src = tmp_path / "scan.tif"
-        Image.new("RGB", (8, 8)).save(src)
-        with pytest.raises(ValueError, match="TIFF/DNG"):
-            remove_ai_metadata(src, tmp_path / "clean.tif")
-        assert not (tmp_path / "clean.tif").exists()
+        out = tmp_path / "clean.tif"
+        Image.new("RGB", (8, 8), (12, 34, 56)).save(src)
+        remove_ai_metadata(src, out)
+        assert out.exists()
+        assert out.read_bytes()[:4] in (b"II*\x00", b"MM\x00*")
+        with Image.open(src) as before, Image.open(out) as after:
+            assert after.format == "TIFF"
+            assert after.tobytes() == before.tobytes()
+
+        bigtiff = tmp_path / "big.tif"
+        bigtiff.write_bytes(b"II+\x00" + b"\x00" * 16)
+        with pytest.raises(ValueError, match="BigTIFF"):
+            remove_ai_metadata(bigtiff, tmp_path / "big_out.tif")
+        assert not (tmp_path / "big_out.tif").exists()
 
     def test_c2pa_chunk_after_large_wav_data_reaches_the_head_scan(self, tmp_path: Path):
         # C2PA puts a RIFF manifest in the last top-level chunk; audio longer than the
@@ -2648,3 +2700,115 @@ class TestIsobmffStripKeepsOffsets:
         assert len(cleaned) == len(data)
         assert cleaned.index(b"mdat") == data.index(b"mdat")
         assert cleaned == ftyp + _blanked(c2pa_box) + mdat
+
+
+class TestXmpGeneratorAndAppleCreditParity:
+    """Detection and lossless removal stay in parity for XMP CreatorTool and Apple AI Credit."""
+
+    def test_gpt_image_2_xmp_creatortool_png_and_jpeg_parity(self, tmp_path: Path):
+        xmp = (
+            b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+            b"<x:xmpmeta><rdf:RDF><rdf:Description>"
+            b"<xmp:CreatorTool>OpenAI GPT Image 2</xmp:CreatorTool>"
+            b"</rdf:Description></rdf:RDF></x:xmpmeta>"
+            b'<?xpacket end="w"?>'
+        )
+        png_info = PngInfo()
+        png_info.add_itxt("XML:com.adobe.xmp", xmp.decode("utf-8"), zip=True)
+        png_src = tmp_path / "gpt_image_2.png"
+        Image.new("RGB", (48, 48), (60, 70, 80)).save(png_src, pnginfo=png_info)
+        assert exif_generator(png_src) == "OpenAI GPT Image 2"
+        assert has_ai_metadata(png_src) is True
+        assert get_ai_metadata(png_src).get("exif_generator") == "OpenAI GPT Image 2"
+        png_out = remove_ai_metadata(png_src, tmp_path / "gpt_clean.png")
+        assert exif_generator(png_out) is None
+        assert has_ai_metadata(png_out) is False
+
+        jpg_src = TestXaiSignature._jpeg_app_pair(
+            tmp_path,
+            b"\xff\xe1",
+            b"http://ns.adobe.com/xap/1.0/\x00" + xmp,
+            "gpt_image_2.jpg",
+        )
+        assert exif_generator(jpg_src) == "OpenAI GPT Image 2"
+        assert has_ai_metadata(jpg_src) is True
+        jpg_out = remove_ai_metadata(jpg_src, tmp_path / "gpt_clean.jpg")
+        assert exif_generator(jpg_out) is None
+        assert has_ai_metadata(jpg_out) is False
+
+    def test_standalone_apple_credit_without_digital_source_type_parity(self, tmp_path: Path):
+        ai_xmp = (
+            b"http://ns.adobe.com/xap/1.0/\x00"
+            b'<x:xmpmeta><rdf:RDF><rdf:Description photoshop:Credit="Apple Photos Generative Edit: Clean Up"/>'
+            b"</rdf:RDF></x:xmpmeta>"
+        )
+        ai_src = TestXaiSignature._jpeg_app_pair(tmp_path, b"\xff\xe1", ai_xmp, "apple_credit_only.jpg")
+        assert exif_generator(ai_src) == "Apple Photos Generative Edit: Clean Up"
+        assert has_ai_metadata(ai_src) is True
+        ai_out = remove_ai_metadata(ai_src, tmp_path / "apple_clean.jpg")
+        assert exif_generator(ai_out) is None
+        assert has_ai_metadata(ai_out) is False
+
+        human_xmp = (
+            b"http://ns.adobe.com/xap/1.0/\x00"
+            b'<x:xmpmeta><rdf:RDF><rdf:Description photoshop:Credit="Jane Doe"/>'
+            b"</rdf:RDF></x:xmpmeta>"
+        )
+        human_src = TestXaiSignature._jpeg_app_pair(tmp_path, b"\xff\xe1", human_xmp, "human_credit.jpg")
+        assert exif_generator(human_src) is None
+        assert not has_ai_metadata(human_src)
+        human_out = remove_ai_metadata(human_src, tmp_path / "human_clean.jpg")
+        assert b'photoshop:Credit="Jane Doe"' in human_out.read_bytes()
+
+
+class TestIptcFlagGarbageAndLateGifMetadata:
+    """Regressions for CLI-flag AISystemUsed values and late GIF XMP/C2PA extensions."""
+
+    def test_iptc_ai_system_rejects_exiftool_cli_flags(self):
+        from remove_ai_watermarks.metadata import iptc_ai_system_in
+
+        payload = (
+            b"<x:xmpmeta><Iptc4xmpExt:AISystemUsed> -xmple:all= -exif:all= -iptc:all="
+            b"</Iptc4xmpExt:AISystemUsed></x:xmpmeta>"
+        )
+        assert iptc_ai_system_in(payload) == "fields present"
+
+    def test_gif_late_metadata_reaches_xmp_after_frames_and_strips_losslessly(self, tmp_path: Path):
+        from remove_ai_watermarks.metadata import _gif_late_metadata, aigc_label, scan_head, strip_and_verify
+
+        gif_base = tmp_path / "anim.gif"
+        frames = [Image.new("RGB", (64, 64), color=(i * 60, 20, 100)) for i in range(4)]
+        frames[0].save(gif_base, save_all=True, append_images=frames[1:], duration=80, loop=0)
+        raw = gif_base.read_bytes()
+        assert raw[-1:] == b"\x3b"
+
+        xmp_packet = (
+            b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+            b'<x:xmpmeta xmlns:TC260="http://www.tc260.org.cn/ns/AIGC/1.0/">'
+            b'<rdf:RDF><rdf:Description TC260:AIGC="{'
+            b'&quot;Label&quot;:&quot;1&quot;,&quot;ContentProducer&quot;:&quot;doubao&quot;}"/>'
+            b"</rdf:RDF></x:xmpmeta>"
+        )
+        # GIF XMP Application Extension uses the magic trailer (0x01, 0xFF..0x00, 0x00)
+        # or sub-blocks: build standard sub-blocks after the 11-byte "XMP DataXMP" header.
+        sub_blocks = bytearray()
+        for idx in range(0, len(xmp_packet), 255):
+            chunk = xmp_packet[idx : idx + 255]
+            sub_blocks.append(len(chunk))
+            sub_blocks.extend(chunk)
+        sub_blocks.append(0)
+        xmp_ext = b"\x21\xff\x0bXMP DataXMP" + bytes(sub_blocks)
+
+        marked_gif = tmp_path / "late_xmp.gif"
+        marked_gif.write_bytes(raw[:-1] + xmp_ext + b"\x3b")
+
+        late = _gif_late_metadata(marked_gif, 32)
+        assert b"TC260:AIGC" in late
+        assert b"TC260:AIGC" in scan_head(marked_gif, size=32)
+        assert aigc_label(marked_gif) is not None
+
+        cleaned, remaining = strip_and_verify(marked_gif, tmp_path / "clean.gif")
+        assert remaining == {}
+        assert aigc_label(cleaned) is None
+        with Image.open(cleaned) as im:
+            assert getattr(im, "n_frames", 1) == 4

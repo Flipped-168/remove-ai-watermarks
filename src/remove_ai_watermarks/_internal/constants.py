@@ -3,8 +3,104 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 from remove_ai_watermarks._internal._generated_c2pa_soft_bindings import C2PA_SOFT_BINDING_ROWS
+
+AudioScheme = Literal["audioseal", "wavmark", "perth", "silentcipher", "all", "auto"]
+AudioProfile = Literal["spectral", "encodec", "combined", "dac", "snac"]
+AudioMethod = Literal["auto", "spectral", "encodec", "combined", "dac", "snac"]
+AudioVendor = Literal[
+    "auto",
+    "google",
+    "elevenlabs",
+    "suno",
+    "udio",
+    "openai",
+    "cartesia",
+    "meta",
+    "resemble",
+    "microsoft",
+]
+AUDIO_VENDORS: tuple[AudioVendor, ...] = get_args(AudioVendor)
+AUDIO_SCHEMES: tuple[AudioScheme, ...] = (
+    "audioseal",
+    "wavmark",
+    "perth",
+    "silentcipher",
+    "all",
+    "auto",
+)
+AUDIO_PROFILES: tuple[AudioProfile, ...] = (
+    "spectral",
+    "encodec",
+    "combined",
+    "dac",
+    "snac",
+)
+AUDIO_METHODS: tuple[AudioMethod, ...] = ("auto", *AUDIO_PROFILES)
+AudioDevice = Literal["auto", "cpu", "mps", "cuda"]
+AUDIO_VOCODER_DEVICES: tuple[AudioDevice, ...] = ("auto", "cpu", "mps", "cuda")
+AUDIO_BANDWIDTHS_KBPS: tuple[int, ...] = (6, 12, 24)
+AUDIO_EXTENSIONS: tuple[str, ...] = (".wav", ".flac", ".mp3", ".m4a", ".ogg", ".oga", ".opus", ".aac", ".mka")
+AUDIO_OUTPUT_EXTENSIONS: tuple[str, ...] = AUDIO_EXTENSIONS
+AUDIO_OPUS_EXTENSIONS: frozenset[str] = frozenset({".ogg", ".oga", ".opus"})
+AUDIO_LOSSY_OUTPUT_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".m4a", *AUDIO_OPUS_EXTENSIONS, ".aac"})
+
+ISOBMFF_VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov", ".m4v"})
+VIDEO_EXTENSIONS: frozenset[str] = frozenset({*ISOBMFF_VIDEO_EXTENSIONS, ".mkv", ".webm", ".avi", ".flv"})
+
+WanExperimentalProfile = Literal[
+    "wan21-synthid",
+    "wan21-seedance",
+    "wan21-synthid-experimental",
+    "wan21-seedance-experimental",
+]
+WAN_EXPERIMENTAL_PROFILES: tuple[WanExperimentalProfile, ...] = (
+    "wan21-synthid",
+    "wan21-seedance",
+    "wan21-synthid-experimental",
+    "wan21-seedance-experimental",
+)
+WAN_SUPPORTED_EXTENSIONS: frozenset[str] = VIDEO_EXTENSIONS
+VideoInvisibleProfile = Literal[
+    "auto",
+    "synthid",
+    "seedance",
+    "seedance-experimental",
+    "wan21-synthid",
+    "wan21-seedance",
+    "wan21-synthid-experimental",
+    "wan21-seedance-experimental",
+]
+VIDEO_INVISIBLE_PROFILES: tuple[VideoInvisibleProfile, ...] = (
+    "auto",
+    "synthid",
+    "seedance",
+    "wan21-synthid",
+    "wan21-seedance",
+    "seedance-experimental",
+    "wan21-synthid-experimental",
+    "wan21-seedance-experimental",
+)
+VIDEO_PROFILE_ALIASES: dict[str, str] = {
+    "seedance": "seedance-experimental",
+    "wan21-synthid": "wan21-synthid-experimental",
+    "wan21-seedance": "wan21-seedance-experimental",
+}
+VideoEncoder = Literal["software", "auto", "videotoolbox", "nvenc"]
+VIDEO_ENCODERS: tuple[VideoEncoder, ...] = get_args(VideoEncoder)
+AllPreset = Literal["lossless-fast", "balanced", "deep-clean"]
+ALL_PRESETS: tuple[AllPreset, ...] = get_args(AllPreset)
+
+DEFAULT_VIDEO_MESSAGE_LONG_SIDE = 512
+VIDEO_MESSAGE_SCHEMES: tuple[Literal["videoseal", "pixelseal", "chunkyseal"], ...] = (
+    "videoseal",
+    "pixelseal",
+    "chunkyseal",
+)
+VIDEO_MESSAGE_METHODS: tuple[Literal["auto", "codec", "vae"], ...] = ("auto", "codec", "vae")
+VIDEO_MESSAGE_DEVICES: tuple[Literal["auto", "cpu", "cuda", "mps"], ...] = ("auto", "cpu", "cuda", "mps")
 
 
 def _tokens(value: str) -> tuple[str, ...]:
@@ -126,6 +222,10 @@ C2PA_AI_VENDORS: tuple[C2paAiVendor, ...] = (
     _vendor(b"Ideogram", "Ideogram", "Ideogram", "Ideogram", asserts_ai=True),
     _vendor(b"xAI Grok Imagine", "xAI Grok Imagine", "xAI Grok Imagine", "xAI", asserts_ai=True),
     _vendor(b"Producer.ai", "Producer.ai", "Producer.ai", "Producer.ai", asserts_ai=True),
+    _vendor(b"Synchronicity Labs", "Sync Labs", "Sync Labs", "Sync Labs", asserts_ai=True),
+    _vendor(b"PixVerse", "PixVerse", "PixVerse", "PixVerse", asserts_ai=True),
+    _vendor(b"Suno Inc", "Suno", "Suno", "Suno", asserts_ai=True),
+    _vendor(b"pixelbin.io", "PixelBin.io", "PixelBin.io", "PixelBin.io"),
     # This signature names only SPRING's legal entity, not a product. Preserve
     # that signer identity without guessing which product produced a file.
     _vendor(b"SPRING (SG) PTE. LTD.", "SPRING (SG) PTE. LTD.", "SPRING (SG) PTE. LTD.", "SPRING"),
@@ -184,6 +284,18 @@ C2PA_AI_VENDORS: tuple[C2paAiVendor, ...] = (
     # conformance list spells the organization "Runway AI, Inc".
     _vendor(b"RUNWAY AI, INC.", "Runway", "Runway", "Runway"),
     _vendor(b"Runway AI, Inc", "Runway", "Runway", "Runway"),
+    _vendor(b"Pruna AI", "Pruna AI", "Pruna AI", "Pruna AI", asserts_ai=True),
+    _vendor(b"Kling AI", "Kuaishou (Kling AI)", "Kuaishou Kling AI", "Kling AI", asserts_ai=True),
+    # Topaz Labs, CyberLink PhotoDirector, Autoenhance.ai, vivo Albums, and Pixelcut
+    # sign both AI-enhanced exports (recording compositeWithTrainedAlgorithmicMedia /
+    # trainedAlgorithmicMedia) and non-AI edits or camera captures, so signer identity
+    # alone never asserts AI origin (asserts_ai=False, matching Adobe and Canva).
+    _vendor(b"Topaz Labs", "Topaz Labs", "Topaz Labs", "Topaz"),
+    _vendor(b"CyberLink", "CyberLink PhotoDirector", "CyberLink PhotoDirector", "CyberLink"),
+    _vendor(b"PhotoDirector", "CyberLink PhotoDirector", "CyberLink PhotoDirector", "PhotoDirector"),
+    _vendor(b"AUTOENHANCE.AI", "Autoenhance.ai", "Autoenhance.ai", "Autoenhance.ai"),
+    _vendor(b"vivo Mobile Communication", "vivo", "vivo", "vivo"),
+    _vendor(b"Pixelcut", "Pixelcut", "Pixelcut", "Pixelcut"),
     _vendor(b"Truepic", "Truepic", None, None),
 )
 
@@ -220,11 +332,17 @@ C2PA_CLAIM_GENERATOR_PLATFORMS: tuple[tuple[str, str], ...] = (
     ("adobe_firefly", "Adobe Firefly"),
     ("firefly", "Adobe Firefly"),
     ("dreamina", "ByteDance Dreamina"),
+    ("pippit", "ByteDance Pippit AI"),
+    ("dola", "ByteDance Dola"),
+    ("sync labs", "Sync Labs"),
+    ("pixelbin.io", "PixelBin.io"),
     ("higgsfield ai", "Higgsfield AI"),
     ("recraft.ai", "Recraft"),
     ("topaz labs image api", "Topaz Labs"),
     ("tiktok ad creative toolbox", "TikTok Ad Creative Toolbox"),
     ("fastvid", "FastVid"),
+    ("ks-c2pa-service", "Kuaishou Kling AI"),
+    ("pruna ai", "Pruna AI"),
     ("capcut", "CapCut (C2PA signer)"),
 )
 
@@ -239,6 +357,9 @@ C2PA_AI_TOOLS = {
         ("Imagen", "Imagen"),
         ("Firefly", "Firefly"),
         ("Dreamina", "Dreamina"),
+        ("Pippit", "Pippit"),
+        ("Dola", "Dola"),
+        ("TIKTOK AD Creative Toolbox", "TikTok Ad Creative Toolbox"),
     )
 }
 
@@ -284,6 +405,20 @@ _C2PA_SOFT_BINDING_LABEL_OVERRIDES = {
     b"io.iscc": "ISCC (content code)",
 }
 
+C2PA_VENDOR_SOFT_BINDING_PREFIXES: tuple[C2paSoftBindingAlgorithm, ...] = (
+    C2paSoftBindingAlgorithm(
+        identifier=0,
+        algorithm="com.suno.fingerprint",
+        kind="fingerprint",
+        decoded_media_types=("audio/*",),
+        encoded_media_types=("audio/*",),
+        display_label="Suno Audio Fingerprint",
+        date_entered="",
+        resolution_apis=(),
+        deprecated=False,
+    ),
+)
+
 C2PA_SOFT_BINDING_REGISTRY = tuple(C2paSoftBindingAlgorithm(*row) for row in C2PA_SOFT_BINDING_ROWS)
 
 
@@ -311,6 +446,7 @@ AI_GENERATOR_TOKENS = frozenset(
         "invokeai",
         "imagen",
         "gpt-image",
+        "gpt image",
         "nano banana",
         "nightcafe",
         "ideogram",

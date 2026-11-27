@@ -15,6 +15,9 @@ SKILL = ROOT / "skills" / "remove-ai-watermarks" / "SKILL.md"
 PLUGIN = ROOT / "skills" / ".claude-plugin" / "plugin.json"
 MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
 CODEX_PLUGIN = ROOT / ".codex-plugin" / "plugin.json"
+CURSOR_PLUGIN = ROOT / ".cursor-plugin" / "plugin.json"
+GEMINI_EXTENSION = ROOT / "gemini-extension.json"
+SERVER_MANIFEST = ROOT / "server.json"
 AGENT_DOC = ROOT / "docs" / "agent-skill.md"
 INSTALL_DOC = ROOT / "docs" / "installation.md"
 INSTALL_REFERENCE = ROOT / "skills" / "remove-ai-watermarks" / "references" / "install.md"
@@ -87,9 +90,82 @@ def test_skill_version_agrees_with_plugin_and_marketplace() -> None:
     metadata_version = re.search(r"(?m)^  version:\s*(.*)$", frontmatter)
     assert metadata_version is not None, "frontmatter metadata.version is missing"
     skill_version = metadata_version.group(1).strip().strip("'\"")
+    assert re.match(r"^[0-9]", skill_version)
     plugin = json.loads(PLUGIN.read_text(encoding="utf-8"))
     marketplace = json.loads(MARKETPLACE.read_text(encoding="utf-8"))
-    assert skill_version == plugin["version"] == marketplace["metadata"]["version"]
+    codex = json.loads(CODEX_PLUGIN.read_text(encoding="utf-8"))
+    cursor = json.loads(CURSOR_PLUGIN.read_text(encoding="utf-8"))
+    gemini = json.loads(GEMINI_EXTENSION.read_text(encoding="utf-8"))
+    assert (
+        skill_version
+        == plugin["version"]
+        == marketplace["metadata"]["version"]
+        == codex["version"]
+        == cursor["version"]
+        == gemini["version"]
+    )
+
+
+def test_cursor_and_gemini_manifests_agree_with_claude_plugin() -> None:
+    plugin = json.loads(PLUGIN.read_text(encoding="utf-8"))
+    cursor = json.loads(CURSOR_PLUGIN.read_text(encoding="utf-8"))
+    gemini = json.loads(GEMINI_EXTENSION.read_text(encoding="utf-8"))
+    server_pkg = json.loads(SERVER_MANIFEST.read_text(encoding="utf-8"))["packages"][0]
+
+    allowed_cursor_keys = {
+        "name",
+        "displayName",
+        "version",
+        "description",
+        "author",
+        "publisher",
+        "homepage",
+        "repository",
+        "license",
+        "logo",
+        "keywords",
+        "category",
+        "commands",
+        "skills",
+        "rules",
+        "mcp",
+        "mcpServers",
+        "minClientVersions",
+    }
+    assert set(cursor) <= allowed_cursor_keys
+    shared_fields = (
+        "name",
+        "displayName",
+        "version",
+        "description",
+        "author",
+        "homepage",
+        "repository",
+        "license",
+        "keywords",
+    )
+    for field in shared_fields:
+        assert cursor[field] == plugin[field], field
+    assert cursor["skills"] == "./skills/"
+    assert (ROOT / cursor["logo"]).is_file()
+    assert (ROOT / cursor["skills"] / "remove-ai-watermarks" / "SKILL.md").is_file()
+
+    for field in ("name", "version", "description"):
+        assert gemini[field] == plugin[field], field
+    assert gemini["contextFileName"] == "skills/remove-ai-watermarks/SKILL.md"
+    assert (ROOT / gemini["contextFileName"]).is_file()
+    expected_args: list[str] = []
+    for arg in server_pkg.get("runtimeArguments", []):
+        if arg["type"] == "named":
+            expected_args.extend([arg["name"], arg["value"]])
+        else:
+            expected_args.append(arg["value"])
+    expected_args.append(server_pkg["identifier"])
+    for arg in server_pkg.get("packageArguments", []):
+        expected_args.append(arg["value"])
+    server = gemini["mcpServers"]["remove-ai-watermarks"]
+    assert server["command"] == server_pkg["runtimeHint"]
+    assert server["args"] == expected_args
 
 
 def test_skill_stays_under_the_500_line_budget() -> None:
@@ -201,17 +277,36 @@ COMMANDS = ROOT / "skills" / "remove-ai-watermarks" / "references" / "commands.m
 INSTALL = ROOT / "skills" / "remove-ai-watermarks" / "references" / "install.md"
 PYPROJECT = ROOT / "pyproject.toml"
 
-_PINNED_ABSENT_FLAGS = ("--model", "--steps", "--guidance-scale")
-_DEVICE_COMMANDS = {("video", "invisible"), ("video", "all"), ("video", "batch")}
+_PINNED_ABSENT_FLAGS = (
+    "--model",
+    "--steps",
+    "--guidance-scale",
+    "--native-guide",
+    "--keep-fps",
+    "--wan-steps",
+    "--no-temporal-stabilize",
+    "--fidelity-anchor",
+    "--text-manifest",
+    "--allow-positive",
+    "--allow-quality-override",
+    "--audio-allow-positive",
+    "--audio-allow-quality-override",
+    "--bandwidth",
+    "--all-streams",
+    "--target-stream",
+    "--inpaint-method",
+    "--humanize",
+    "--unsharp",
+)
 
 
-def _cli_commands() -> dict[tuple[str, ...], object]:
+def _cli_commands() -> dict[tuple[str, ...], Any]:
     """Every leaf command of the installed CLI, keyed by its invocation path."""
     import click
 
     from remove_ai_watermarks.cli import main
 
-    found: dict[tuple[str, ...], object] = {}
+    found: dict[tuple[str, ...], Any] = {}
 
     def walk(group: click.Group, path: tuple[str, ...] = ()) -> None:
         for name, command in group.commands.items():
@@ -226,7 +321,7 @@ def _cli_commands() -> dict[tuple[str, ...], object]:
 
 
 def _long_options(command: object) -> set[str]:
-    return {opt for param in command.params for opt in param.opts if opt.startswith("--")}
+    return {opt for param in command.params for opt in (*param.opts, *param.secondary_opts) if opt.startswith("--")}
 
 
 def _choices(command: object, option: str) -> set[str]:
@@ -271,7 +366,10 @@ def test_flags_the_skill_calls_absent_exist_on_no_command() -> None:
 
 def test_device_exists_exactly_where_the_skill_says_it_does() -> None:
     with_device = {path for path, command in _cli_commands().items() if "--device" in _long_options(command)}
-    assert with_device == _DEVICE_COMMANDS
+    documented = {
+        tuple(command.split()) for command in _documented(SKILL.read_text(encoding="utf-8"), "`--device` exists on")
+    }
+    assert with_device == documented
 
 
 def test_documented_exit_codes_match_the_constants() -> None:
@@ -303,7 +401,7 @@ def test_extras_named_in_the_skill_exist_in_pyproject() -> None:
 
 # ── A found CLI is not a working CLI ──
 # The probe called any binary on PATH "ok", and the skill installed only when the
-# binary was absent. Homebrew ships the default package, which has no pixel stack,
+# binary was absent. A base-only install has no pixel stack,
 # so the advertised install path produced a CLI whose first `visible` died on a
 # missing cv2 and whose `identify` silently dropped the visible detectors. These
 # tests pin the three halves of that fix: a readable error, an honest report, and a
@@ -439,6 +537,7 @@ def test_probe_reads_capability_not_presence() -> None:
     assert report["advice"]["visible"] == "needs_visible_extra"
     assert report["advice"]["identify"] == "metadata_only_no_pixels"
     assert report["advice"]["next"] == "install_visible"
+    assert "brew reinstall wiltodelta/tap/remove-ai-watermarks --with-visible" in report["advice"]["detail"]
     assert any(call[1:2] == ["visible"] for call in calls), "the probe never exercised the pixel path"
 
 
@@ -545,18 +644,6 @@ def test_probe_minimum_version_is_a_release_that_exists() -> None:
     assert current >= probe.MIN_CLI_VERSION, "the probe demands a version the project has not released"
 
 
-def test_skill_version_agrees_across_every_manifest() -> None:
-    """Four files carry this version, and a catalog reads a different one from each."""
-    frontmatter = _frontmatter(SKILL.read_text(encoding="utf-8"))
-    match = re.search(r'(?m)^\s+version:\s*"?([0-9][^"\n]*?)"?\s*$', frontmatter)
-    assert match is not None, "SKILL.md frontmatter no longer carries metadata.version"
-    plugin = json.loads(PLUGIN.read_text(encoding="utf-8"))
-    marketplace = json.loads(MARKETPLACE.read_text(encoding="utf-8"))
-    codex = json.loads(CODEX_PLUGIN.read_text(encoding="utf-8"))
-
-    assert match.group(1) == plugin["version"] == marketplace["metadata"]["version"] == codex["version"]
-
-
 def test_a_bad_invocation_shares_the_no_signal_exit_code(tmp_path: Path) -> None:
     """Click's usage errors exit 2 as well, so the skill must not read 2 as a verdict."""
     from click.testing import CliRunner
@@ -631,12 +718,20 @@ def test_documented_vendor_cohorts_match_the_cli() -> None:
     invisible to them. Meta Muse Image carries no provenance at all, so that flag is
     the only route to cleaning one.
     """
-    documented = _documented(COMMANDS.read_text(encoding="utf-8"), "Vendor cohorts:")
+    text = COMMANDS.read_text(encoding="utf-8")
+    documented = _documented(text, "Vendor cohorts:")
+    documented_audio = _documented(text, "Audio vendor cohorts:")
     commands = _cli_commands()
 
     assert documented == _choices(commands[("invisible",)], "--vendor")
-    for path in (("all",), ("batch",)):
-        assert _choices(commands[path], "--vendor") == documented, f"{path[0]} disagrees with invisible"
+    assert _choices(commands[("batch",)], "--vendor") == documented | documented_audio
+    assert _choices(commands[("all",)], "--vendor") == documented | documented_audio
+    for path in (("audio", "invisible"), ("audio", "all"), ("audio", "batch"), ("video", "audio")):
+        assert _choices(commands[path], "--vendor") == documented_audio, f"{path} disagrees with audio vendor cohorts"
+    for path in (("video", "all"), ("video", "batch")):
+        assert _choices(commands[path], "--audio-vendor") == documented_audio, (
+            f"{path} disagrees with audio vendor cohorts"
+        )
 
 
 def test_documented_pipeline_profiles_match_the_cli() -> None:
@@ -700,10 +795,10 @@ def test_video_probe_runs_the_cli_interpreter_without_loading_models(tmp_path: P
 
     def run(argv: list[str], timeout: float = 8) -> tuple[int, str, str]:
         calls.append(argv)
-        return 0, json.dumps({"pixels": "ok", "invisible": "installed"}), ""
+        return 0, json.dumps({"pixels": "ok", "invisible": "installed", "tools": "installed"}), ""
 
     probe._run = run
-    assert probe._video_stacks(str(cli)) == {"pixels": "ok", "invisible": "installed"}
+    assert probe._video_stacks(str(cli)) == {"pixels": "ok", "invisible": "installed", "tools": "installed"}
     assert len(calls) == 1
     assert calls[0][:2] == [interpreter, "-c"]
     # Execute the exact child code against the real package's availability seams.
@@ -737,6 +832,7 @@ def test_video_runtime_probe_reports_both_real_availability_seams(
     guard = RuntimeError("missing video") if video_missing else None
     with (
         patch.dict(sys.modules, {"av": SimpleNamespace(), "diffusers": SimpleNamespace(AutoencoderKL=object)}),
+        patch("remove_ai_watermarks.video_tools.bundled_video_tools_available", return_value=True),
         patch.object(video, "_require_video_runtime", side_effect=guard) as checked_video,
         patch.object(video_invisible, "is_available", return_value=not diffusion_missing) as checked_diffusion,
         patch.object(video_invisible, "load_video_vae_runtime", side_effect=AssertionError("model load")),
@@ -748,6 +844,7 @@ def test_video_runtime_probe_reports_both_real_availability_seams(
     assert result == {
         "pixels": "missing" if video_missing else "ok",
         "invisible": "missing" if diffusion_missing else "installed",
+        "tools": "installed",
     }
 
 
@@ -756,4 +853,21 @@ def test_unrecognized_cli_launcher_is_unverified(tmp_path: Path) -> None:
     cli = tmp_path / "launcher"
     cli.write_text('#!/bin/sh\nexec unrecognized-wrapper "$@"\n')
     probe._run = lambda *_a, **_kw: pytest.fail("unknown launcher must not run")
-    assert probe._video_stacks(str(cli)) == {"pixels": "unknown", "invisible": "unknown"}
+    assert probe._video_stacks(str(cli)) == {"pixels": "unknown", "invisible": "unknown", "tools": "unknown"}
+
+
+def test_probe_accepts_bundled_tools_without_system_ffmpeg() -> None:
+    probe = _probe_module()
+    probe._video_stacks = lambda _cli: {"pixels": "ok", "invisible": "installed", "tools": "installed"}
+    probe._which = lambda name: None if name in {"ffmpeg", "ffprobe"} else "/synthetic/executable"
+    probe._has_cuda = lambda: False
+    probe._cli = lambda: {"found": True, "path": "/synthetic/cli", "outdated": False}
+    probe._pixel_stack = lambda _cli: "ok"
+    probe._invisible_stack = lambda _cli: "missing"
+    probe._audio_stack = lambda _cli: "ok"
+    report = probe.build_report()
+    assert report["ffmpeg"] is True
+    assert report["ffprobe"] is True
+    assert report["advice"]["video_visible"] == "ok"
+    assert report["advice"]["video_invisible"] == "ok_cpu_or_gpu"
+    assert report["advice"]["audio_invisible"] == "processor_ok_decoder_unverified"

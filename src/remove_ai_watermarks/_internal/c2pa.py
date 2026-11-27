@@ -24,6 +24,7 @@ from remove_ai_watermarks._internal.constants import (
     C2PA_SIGNATURES,
     C2PA_SOFT_BINDING_REGISTRY,
     C2PA_SOFT_BINDINGS,
+    C2PA_VENDOR_SOFT_BINDING_PREFIXES,
     PNG_SIGNATURE,
     SYNTHID_EDIT_SIGNERS,
     C2paSoftBindingAlgorithm,
@@ -393,12 +394,23 @@ def c2pa_vendor_platform(text: str) -> str | None:
 def c2pa_info_has_invismark(info: dict[str, Any]) -> bool:
     """Return whether parsed C2PA info declares Microsoft InvisMark."""
     soft_bindings = info.get("soft_binding_vendors")
-    return isinstance(soft_bindings, list) and "Microsoft InvisMark" in soft_bindings
+    if isinstance(soft_bindings, list) and "Microsoft InvisMark" in soft_bindings:
+        return True
+    soft_binding = info.get("soft_binding")
+    if isinstance(soft_binding, str) and "Microsoft InvisMark" in soft_binding:
+        return True
+    algorithm = info.get("soft_binding_algorithm")
+    return isinstance(algorithm, str) and "com.microsoft.invismark" in algorithm
 
 
 def c2pa_info_has_removal_hint(info: dict[str, Any]) -> bool:
     """Return whether a C2PA AI or watermark claim should keep removal fail-safe."""
-    return bool(info.get("ai_source_kind") or info.get("synthid_watermark") or c2pa_info_has_invismark(info))
+    return bool(
+        info.get("ai_source_kind")
+        or info.get("c2pa_identity_ai")
+        or info.get("synthid_watermark")
+        or c2pa_info_has_invismark(info)
+    )
 
 
 def _has_suffix(codes: list[str], suffixes: tuple[str, ...]) -> bool:
@@ -631,6 +643,11 @@ def _structured_manifest_fields(store: dict[str, Any]) -> dict[str, Any]:
                 source_type = action.get("digitalSourceType")
                 if isinstance(source_type, str):
                     source_types.append(source_type)
+                parameters = action.get("parameters")
+                if isinstance(parameters, dict):
+                    adobe_source_type = cast("dict[object, object]", parameters).get("com.adobe.digitalSourceType")
+                    if isinstance(adobe_source_type, str):
+                        source_types.append(adobe_source_type)
                 software_agent = action.get("softwareAgent")
                 if isinstance(software_agent, dict):
                     name = cast("dict[object, object]", software_agent).get("name")
@@ -750,8 +767,8 @@ def soft_binding_vendors_in(buffer: bytes) -> list[str]:
 
 
 def soft_binding_registry_entries_in(buffer: bytes) -> tuple[C2paSoftBindingAlgorithm, ...]:
-    """Return exact registered soft-binding entries named in manifest bytes."""
-    return tuple(
+    """Return exact registered and known vendor-prefix soft-binding entries named in manifest bytes."""
+    official = (
         entry
         for entry in C2PA_SOFT_BINDING_REGISTRY
         if (algorithm := entry.algorithm.encode()) in buffer
@@ -760,12 +777,26 @@ def soft_binding_registry_entries_in(buffer: bytes) -> tuple[C2paSoftBindingAlgo
             buffer,
         )
     )
+    supplemental = (
+        entry
+        for entry in C2PA_VENDOR_SOFT_BINDING_PREFIXES
+        if (prefix := entry.algorithm.encode()) in buffer
+        and re.search(
+            rb"(?<![A-Za-z0-9.-])" + re.escape(prefix) + rb"(?:\.[A-Za-z0-9-]+)*(?![A-Za-z0-9.-])",
+            buffer,
+        )
+    )
+    return (*official, *supplemental)
 
 
 def soft_binding_labels(entries: Iterable[C2paSoftBindingAlgorithm], *, kind: str | None = None) -> list[str]:
     """Return stable display labels for matching registry entries."""
     return sorted(
-        {C2PA_SOFT_BINDINGS[entry.algorithm.encode()] for entry in entries if kind is None or entry.kind == kind}
+        {
+            C2PA_SOFT_BINDINGS.get(entry.algorithm.encode(), entry.display_label)
+            for entry in entries
+            if kind is None or entry.kind == kind
+        }
     )
 
 
@@ -839,6 +870,7 @@ def _populate_registry_fields(buffer: bytes, info: dict[str, Any]) -> bool:
     if soft_bindings:
         info["soft_binding_vendors"] = soft_bindings
         info["soft_binding"] = ", ".join(soft_bindings)
+        info["soft_binding_algorithm"] = ", ".join(entry.algorithm for entry in soft_binding_entries)
     return ai_source
 
 
@@ -919,7 +951,7 @@ def cbor_text_after(payload: bytes, key: bytes) -> str | None:
         return raw.decode("latin1", errors="replace")
 
 
-def _parse_c2pa_chunk(payload: bytes, info: dict[str, Any]) -> None:
+def parse_c2pa_chunk(payload: bytes, info: dict[str, Any]) -> None:
     info.update(_base_info(len(payload), fallback=True))
     _populate_registry_fields(payload, info)
     for key, output_key in ((b"name", "claim_generator"), (b"specVersion", "c2pa_spec")):
@@ -933,15 +965,126 @@ def _parse_c2pa_chunk(payload: bytes, info: dict[str, Any]) -> None:
             info["timestamps"] = timestamps[:3]
 
 
-def _extract_c2pa_info_png(image_path: Path) -> dict[str, Any]:
-    if image_path.suffix.casefold() != ".png":
-        return {}
-    chunk = _find_c2pa_chunk(image_path)
-    if chunk is None:
+_parse_c2pa_chunk = parse_c2pa_chunk
+
+_RAW_APP11_HEADER_RE = re.compile(r"^\s*app11\s+\d+\s+", re.ASCII)
+_MAX_RAW_APP11_PROFILE_BYTES = 8 * 1024 * 1024
+
+
+def raw_app11_jumbf_bytes(profile_text: str) -> bytes | None:
+    """Extract raw C2PA JUMBF bytes from an ImageMagick ``Raw profile type app11`` string."""
+    if not profile_text or len(profile_text) > _MAX_RAW_APP11_PROFILE_BYTES:
+        return None
+    match = _RAW_APP11_HEADER_RE.match(profile_text)
+    if match is None:
+        return None
+    try:
+        raw = bytes.fromhex(profile_text[match.end() :])
+    except ValueError:
+        return None
+    if len(raw) < 8:
+        return None
+    jumb_index = raw.find(b"jumb")
+    jumbf = raw[jumb_index - 4 :] if jumb_index >= 4 else raw
+    return jumbf if _looks_like_c2pa(jumbf) else None
+
+
+def c2pa_info_from_raw_app11_profile(profile_text: str) -> dict[str, Any]:
+    """Decode C2PA metadata from an ImageMagick ``Raw profile type app11`` text payload."""
+    jumbf = raw_app11_jumbf_bytes(profile_text)
+    if jumbf is None:
         return {}
     info: dict[str, Any] = {}
-    _parse_c2pa_chunk(chunk.payload, info)
+    parse_c2pa_chunk(jumbf, info)
     return info
+
+
+def _decode_png_text_body(kind: bytes, payload: bytes) -> str | None:
+    """Inflate and decode a PNG ``tEXt``/``zTXt``/``iTXt`` payload after its keyword."""
+    import zlib
+
+    keyword, sep, rest = payload.partition(b"\x00")
+    if not sep or keyword.strip().lower() != b"raw profile type app11":
+        return None
+    if kind == b"tEXt":
+        return rest.decode("latin-1")
+    if kind == b"zTXt":
+        if not rest or rest[0] != 0:
+            return None
+        try:
+            decomp = zlib.decompressobj()
+            raw = decomp.decompress(rest[1:], _MAX_RAW_APP11_PROFILE_BYTES + 1)
+        except zlib.error:
+            return None
+        return None if len(raw) > _MAX_RAW_APP11_PROFILE_BYTES else raw.decode("latin-1")
+    # iTXt: comp_flag(1) + comp_method(1) + lang\0 + translated\0 + text
+    if len(rest) < 4:
+        return None
+    comp_flag, comp_method = rest[0], rest[1]
+    parts = rest[2:].split(b"\x00", 2)
+    if len(parts) < 3:
+        return None
+    body = parts[2]
+    if comp_flag == 1:
+        if comp_method != 0:
+            return None
+        try:
+            decomp = zlib.decompressobj()
+            body = decomp.decompress(body, _MAX_RAW_APP11_PROFILE_BYTES + 1)
+        except zlib.error:
+            return None
+        if len(body) > _MAX_RAW_APP11_PROFILE_BYTES:
+            return None
+    return body.decode("utf-8", "replace")
+
+
+def _extract_c2pa_info_png(image_path: Path) -> dict[str, Any]:
+    """Single-pass PNG C2PA reader covering native ``caBX`` and ImageMagick ``app11`` chunks."""
+    try:
+        stream = image_path.open("rb")
+    except OSError:
+        return {}
+    app11_fallback: dict[str, Any] = {}
+    with stream:
+        if stream.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
+            return {}
+        file_size = stream.seek(0, 2)
+        stream.seek(len(PNG_SIGNATURE))
+        while True:
+            header = stream.read(_PNG_HEADER.size)
+            if len(header) != _PNG_HEADER.size:
+                return app11_fallback
+            length, kind = _PNG_HEADER.unpack(header)
+            if length + 4 > file_size - stream.tell():
+                return app11_fallback
+            if kind == C2PA_CHUNK_TYPE:
+                payload = stream.read(length)
+                stream.seek(4, 1)
+                if _looks_like_c2pa(payload):
+                    info: dict[str, Any] = {}
+                    _parse_c2pa_chunk(payload, info)
+                    return info
+            elif (
+                not app11_fallback
+                and kind in (b"tEXt", b"zTXt", b"iTXt")
+                and 24 <= length <= _MAX_RAW_APP11_PROFILE_BYTES
+            ):
+                peek_len = min(length, 32)
+                peek = stream.read(peek_len)
+                kw, sep, _ = peek.partition(b"\x00")
+                if sep and kw.strip().lower() == b"raw profile type app11":
+                    payload = peek + stream.read(length - peek_len)
+                    stream.seek(4, 1)
+                    if (text := _decode_png_text_body(kind, payload)) and (
+                        parsed := c2pa_info_from_raw_app11_profile(text)
+                    ):
+                        app11_fallback = parsed
+                else:
+                    stream.seek(length - peek_len + 4, 1)
+            else:
+                stream.seek(length + 4, 1)
+            if kind == b"IEND":
+                return app11_fallback
 
 
 def _extract_c2pa_info_impl(image_path: Path) -> dict[str, Any]:
@@ -1006,3 +1149,51 @@ def inject_c2pa_chunk(target_path: Path, output_path: Path, c2pa_chunk: bytes) -
                 _copy_bytes(source, target, length + 4)
             if kind == b"IEND":
                 break
+
+
+# C2PA fields that describe a manifest without asserting AI. A platform that
+# re-signs every upload (YouTube, "opened" and "transcoded", or Anthropic Files)
+# leaves only these, and the signer's name alone is not an AI generator claim.
+C2PA_STRUCTURAL_MARKERS: frozenset[str] = frozenset(
+    {
+        "c2pa_manifest",
+        "claim_generator",
+        "ai_tool",
+        "c2pa_spec",
+        "issuer",
+        "actions",
+        "c2pa_validation_source",
+        "c2pa_validation_state",
+        "c2pa_integrity",
+        "c2pa_signature",
+        "c2pa_signer_trust",
+        "c2pa_signer_validity",
+        "soft_binding",
+        "soft_binding_algorithm",
+        "soft_binding_value",
+    }
+)
+
+
+def markers_claim_ai(markers: dict[str, str]) -> bool:
+    """Return whether container metadata asserts AI origin rather than neutral C2PA transport."""
+    if not markers:
+        return False
+    from remove_ai_watermarks._internal.constants import C2PA_AI_TOOLS, C2PA_IDENTITY_AI_ORGS
+
+    source_type = markers.get("source_type", "")
+    if any(key not in C2PA_STRUCTURAL_MARKERS and key != "source_type" for key in markers):
+        return True
+    source_type_cf = source_type.casefold()
+    if (
+        "trainedalgorithmicmedia" in source_type_cf
+        or "compositesynthetic" in source_type_cf
+        or source_type.startswith("c2pa.ai-disclosure")
+    ):
+        return True
+    issuer = markers.get("issuer", "")
+    return any(org in issuer for org in C2PA_IDENTITY_AI_ORGS) or any(
+        bool(value)
+        and (claim_generator_platform(value) is not None or bool(registry_word_matches(value, C2PA_AI_TOOLS)))
+        for value in (markers.get("claim_generator", ""), markers.get("ai_tool", ""))
+    )

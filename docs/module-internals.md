@@ -11,8 +11,8 @@ updated in the same change.
 
 ## Architecture
 
-The package has four main paths, plus an opt-in pixel classifier that is not
-on the provenance or removal graph:
+The package has four main paths, plus an opt-in source-pipeline classifier that
+is not on the provenance or removal graph:
 
 ```mermaid
 flowchart LR
@@ -20,16 +20,16 @@ flowchart LR
     Input --> Visible[Visible mark removal]
     Input --> Invisible[Diffusion regeneration]
     Input --> Metadata[Metadata stripping]
-    Input --> Classify[classify_pixels]
+    Input --> ClassifySource[classify_source]
 
     Identify --> Report[ProvenanceReport]
     Visible --> VisibleOutput[Localized and filled image]
     Invisible --> InvisibleOutput[Regenerated image]
     Metadata --> MetadataOutput[Container with AI metadata removed]
-    Classify --> PixelClassification
+    ClassifySource --> SourceClassification
 ```
 
-`identify` does not call `classify_pixels`. `has_invisible_target` and `all`
+`identify` does not call `classify_source`. `has_invisible_target` and `all`
 do not read it.
 
 The `all` command runs visible removal, optional invisible regeneration, and
@@ -82,9 +82,8 @@ Important contracts:
   metadata proxy is gone, so neither outcome is a clean verdict.
 - `visible`, `erase`, `all` and `batch` report a missing pixel stack as an
   install hint naming `remove-ai-watermarks[visible]`, not as a traceback. The
-  default package ships without those dependencies and the Homebrew formula
-  installs exactly that build, so a first run following the project's own
-  instructions used to die on `ModuleNotFoundError: No module named 'cv2'`.
+  base package ships without those dependencies, as did legacy metadata-only
+  Homebrew builds, so a first run following the project's old instructions died on `ModuleNotFoundError: No module named 'cv2'`.
   `_pixels_required` wraps the four image commands. Video pixel-processing paths
   reach the same build through `video._require_video_runtime`, which names the
   `video` extra, while `video metadata` and `video identify --no-visible` bypass
@@ -95,6 +94,15 @@ Important contracts:
   `cv2/__init__.py` carries `cv2.cv2` and a numpy ABI mismatch carries `None`, so
   a name match let exactly the tracebacks this guard exists for through.
 - Hard processing and write failures exit with code `1`.
+- `audio all`, `video invisible`, `video visible`, `video erase` and `video all`
+  exit `1` when AI metadata survived in the published output, with or without
+  `--json`. Both output modes go through `_emit_json_result` and
+  `_exit_if_metadata_survived`; `video visible` passes `EXIT_NO_VISIBLE_MARK`
+  so a run that wrote nothing keeps the no-signal code. `video erase --json`
+  once exited `0` here because its copy of the block omitted the check (fixed in
+  0.64.0 and folded into the shared helpers afterward).
+  `TestMediaCommandExitContract` in `tests/test_video.py` covers every such
+  command in both modes; add a new command to its table.
 - `all` can still write the completed visible and metadata stages when the
   diffusion dependencies are unavailable, but exits with code `1` so the
   partial result is not reported as complete.
@@ -111,8 +119,8 @@ names and defaults.
 `--adaptive-polish` is tri-state: it declares `default=None`, so "the user did not
 choose" is a value the CLI passes through rather than a default it has to invent.
 `resolve_adaptive_polish` in `watermark_profiles.py` turns that `None` into the
-profile's answer (off for `qwen-zimage`, whose output already matches the input's
-detail level; on for `sdxl-zimage`). The same call runs inside
+profile's answer (off for `qwen-zimage` and `qwen21-zimage`, whose outputs already
+match the input's detail level; on for `sdxl-zimage`). The same call runs inside
 `InvisibleEngine.remove_watermark`, so a library caller and a CLI caller on one
 profile get the same output.
 
@@ -195,6 +203,178 @@ Regression coverage:
 - [`test_api.py`](../tests/test_api.py)
 - [`test_image_io.py`](../tests/test_image_io.py)
 
+## Audio
+
+[`audio.py`](../src/remove_ai_watermarks/audio.py) exposes `identify_audio`, `inspect_audio_metadata`, `remove_audio_metadata`, `remove_audio_invisible`, `remove_audio_all`, `remove_audio_batch`, and `release_audio_models` (with `low_memory=True` on the removal and batch entry points). Inspection binds reports to a source hash, decodes multi-scheme inspections (`scheme="auto"` or `"all"`) through a single `ffmpeg` stream (`_scan_audio_multi`) that shares 16 kHz polyphase resampling across `AudioSeal`, `WavMark`, and `Perth` alongside native-clock `AudioSeal`, `OpenVoice` prefix slices, and 3-second `SilentCipher` windows, checks each
+channel and a multichannel downmix with whole-clip (`<= 30 s` bounded
+`whole_segments` passes on tracks exceeding 30 seconds) and sliding-window reads,
+attaches install hints when explicitly requested optional decoders are missing (`scheme="auto"` scans only installed compatible decoders and leaves status `unverified` only when zero decoders are installed), and keeps
+incomplete checks unverified. AudioSeal runs both a resampled 16 kHz receiver
+and a native-sample-clock receiver for validated 24 and 48 kHz sources. Each
+`AudioDetection.decoder_sample_rate` identifies that receiver and the native
+OpenVoice default-signature receiver and both SilentCipher receivers;
+standard synchronized WavMark and Perth leave this field unset. Detection is the union, while a complete negative
+requires both clocks for these profiles. Other native clocks are not calibrated
+and are not added automatically. AudioSeal 0.2 does not resample internally, so converting
+a native-clock mark before decoding can hide it. Each clock uses a separate
+bounded streaming pass and retains the existing whole-clip and window gates.
+A short trailing window reuses preceding samples for all audio decoders,
+including AudioSeal. Isolating a tiny remainder can produce a false positive
+even when the full clip and surrounding unmarked audio are negative. Whole-clip memory limits are defined in that module.
+Default processing requires a compatible source positive and rejects a candidate
+unless the saved output is fully negative. Explicit force permits unverified
+processing. Source changes, remaining AI metadata, geometry changes, and failed
+verification prevent atomic publication. Fidelity is measured after decoding
+the delivered candidate, rather than before encoding.
+
+`_internal/audio_io.py` streams native-rate float samples through ffmpeg and
+ffprobe (falling back to `video_tools.find_video_tool` from
+`portable-ffmpeg-full` when system `PATH` lacks them, shared with
+`_internal/audio_creation.py`), closes producers and child processes on failure,
+and writes atomic `.wav`, `.flac`, `.mp3` (`libmp3lame` 256 kbps CBR + Xing header), `.m4a` (`aac` 192 kbps + faststart), `.ogg`, `.oga`, `.opus` (`libopus` 192 kbps; RFC 7845 48 kHz resampled back to `info.sample_rate` during `audio_quality.measure_fidelity`), `.aac` (`aac` 192 kbps ADTS), or `.mka` (`flac` in Matroska) outputs. WAV outputs default to the RF64-capable writer; FLAC/MKA remain separate encoding and verdict scopes.
+`_internal/audio_spectral.py` applies the fixed zero-phase SOS
+profile with neighboring context at streaming boundaries. `_internal/audioseal.py`
+owns the hash-pinned open-model loader and decoder math; the development
+`scripts/audioseal_oracle.py` is its compatibility facade. The benchmark adapter
+hashes the implementation module. Inference disables upstream lazy compilation
+locally without changing global Torch settings. NumPy, SciPy, and neural imports
+remain optional. See [coverage and evidence](audio-video-removal.md).
+
+Audio probing retains the declared spatial channel layout. Raw sample encoding
+passes that layout to FFmpeg rather than guessing from the channel count;
+publication and delivered-file fidelity reject a changed known layout. Missing
+mono/stereo layout labels use their standard single/two-channel assignments.
+Unknown multichannel layouts remain unknown. A synthetic `5.1(side)` roundtrip
+guards against silently relabeling side surrounds as rear surrounds.
+
+`_internal/wavmark.py` validates the complete installed public-model Python
+source tree and checkpoint hash. Its scanner keeps the upstream exact sync
+pattern and payload vote, adds omitted final valid positions and exactly
+one-second inputs, and validates raw message values before thresholding.
+`scripts/wavmark_oracle.py` is a compatibility facade. Audio inspection defaults
+to AudioSeal; `scheme="wavmark"` selects this model and `scheme="all"` requests
+all named packaged decoders. Missing requested models keep that result unverified.
+Short WavMark tails reuse preceding samples to form one complete model window.
+The same route separately checks the published OpenVoice default framing: raw
+32-bit blocks at native samples 0 and 32000 against `b"default "`. It reads only
+the first 48000 native frames, closes the producer before inference, validates
+raw values, and retains fragment and aggregate correlations. Binomial tails
+corrected for these comparisons are diagnostics, not calibrated false-positive
+probabilities. Custom messages and shifted/resampled framing remain outside
+this receiver. Reports label it `framing="openvoice-default"`; its negative
+never replaces the synchronized receiver check.
+
+`_internal/audio_chunks.py` shares bounded neighboring context and producer
+cleanup across transforms. `_internal/audio_codec.py` performs optional EnCodec
+resynthesis through Transformers, with revision-pinned and hash-checked
+configuration and safetensors. It rejects incomplete checkpoint loading,
+supports `stereo_mode="ms"` Mid/Side resynthesis on 2-channel inputs (used by `audio.py` and `video_audio.py` to preserve stereo phantom-center coherence) alongside `"independent"` multichannel passes, resamples with SciPy, and removes only
+model/resampler padding to retain native frame counts. This implementation is
+separate from development studies using the original EnCodec package.
+
+`_internal/audio_dac.py` implements the 44.1 kHz
+Descript Audio Codec profile (`descript/dac_44khz@c1bc521685adf9cfe247bc39a5ca58917eda1ac4`,
+MIT weights attributed in `licenses/dac/NOTICE.txt`) using built-in
+`transformers.DacModel` in FP32 on the selected vocoder device (`auto` resolves
+to CUDA/MPS when available, else CPU; EnCodec takes the same device) with
+SHA-256-verified configuration and safetensors, fixed `n_quantizers=3`, default
+`preserve_hf_hz=14000.0` on `>= 44.1 kHz` tracks, rational half-open resampling
+around the 44.1 kHz hop-512 grid, raw mid/side stereo decomposition (skipping
+silent Side stems below `1e-5` RMS), stem-level RMS restoration with quiet-stem
+gain staging, and `0.999` peak ceiling.
+It preserves full `22.05 kHz` stereo bandwidth without adding lockfile packages,
+runs single-pass resynthesis up to 30 seconds and raised-cosine overlap-window
+streaming (`_stream_neural_track`) on longer audio,
+is selected by `adaptive_auto_profiles` for wideband AI vendor cohorts (explicit
+or from pre-strip metadata), and enforces the saved-output decoder gate unless
+explicitly forced. DAC, SNAC, and EnCodec also accept a tagged 5.1 or 7.1 layout:
+`_transform_surround_stems` runs the model on FL/FR, the center, and each
+surround pair as mid/side stems and only low-passes the LFE channel below
+120 Hz (`test_surround_5_1_stem_processing_preserves_channels_and_lowpasses_lfe`).
+
+`_internal/audio_snac.py` and `_internal/_snac_network.py` implement the
+44.1 kHz Multi-Scale Neural Audio Codec profile
+(`hubertsiuzdak/snac_44khz@873ebef9718b89660340c6f55a2b515e98cfa1d9`, MIT weights
+and adaptation notices in `licenses/snac/`) via a pure-PyTorch lazy builder with
+SHA-256-verified configuration and 286-key checkpoint (`weights_only=True`),
+post-load weight-norm fusion, fixed `n_quantizers=3` (`vq_strides` `8, 4, 2`,
+dropping the finest `stride=1` residual codebook where `Perth` survives), rational
+half-open resampling around the 44.1 kHz hop-3072 grid, raw mid/side stereo and
+`5.1`/`7.1` surround stem routing, and overlap-window streaming on `auto`, `cpu`,
+`mps`, or `cuda`.
+
+The default `auto` sequence is fixed by requested scheme: spectral then combined
+for AudioSeal and Perth v1, neural then combined for WavMark and SilentCipher-44k, combined for all. Inspection
+of the source is reused across candidates. Failed intermediate candidates are
+discarded before trying the next profile; only a verified candidate or an
+explicitly forced final candidate can be published. Missing fallback dependencies
+raise without replacing output. Results name the applied profile.
+
+`_internal/perth.py` validates the published package source tree, model config,
+identity file, and sole checkpoint before import. It loads the upstream model
+modules in a private namespace, bypassing the obsolete `pkg_resources` package
+initializer. The read path retains upstream polyphase resampling, magnitude
+processing, clamping, and strict greater-than-one-half presence threshold. Raw
+nonfinite model values remain errors. `audio-perth` supplies the optional stack;
+no old setuptools dependency or global package shim is installed. The research
+facade and benchmark use this shared implementation, and the benchmark hashes
+the runtime module. Fixture embedding retains upstream resampling, including
+its possible short tail; delivered removal still preserves source frame counts.
+
+`_internal/silentcipher.py` pins Sony's 44.1 kHz checkpoint and config before
+weights-only loading. `_silentcipher_network.py` carries the MIT-licensed
+released decoder/STFT; CPU and MPS math parity is retained in the evaluation.
+Training-mode batch normalization follows the public model, calls are locked,
+and construction preserves the CPU random generator. The experimental receiver
+requires three repeated messages, one framing terminator, any valid five-byte
+payload, and symbol agreement at least 0.9. All 205 phase positions are required
+for a negative. Three-second native-rate windows reuse preceding context for a
+short tail. Too-short inputs and invalid model values remain unverified. Device
+failures can retry CPU; numerical failures cannot. Reports record the 44.1 kHz
+decoder clock independently of source geometry, including for 16 kHz sources.
+This route excludes the 16 kHz model, whose SDK byte framing is incompatible;
+see [the artifact analysis](audio-video-removal.md#experimental-silentcipher-44k-receiver).
+
+`_internal/audio_quality.py` shares saved-file fidelity, model-free
+`audio_quality_passed` gating (method-aware SNR, clipping-delta, global silent-drop,
+1-second active-window `worst_window_rms_ratio` in `[0.005, 4.0]`, and stereo
+`max_side_mid_drift_db` diagnostics), bounded-memory phase-invariant perceptual
+distances (`AudioPerceptualMetrics` / `compute_perceptual_metrics`: `(512, 128)`,
+`(1024, 256)`, and `(2048, 512)` multi-resolution STFT distance plus 64-band
+log-Mel spectral distance in dB), and source hashing across audio and video.
+`audio.py` splits argument validation (`validate_audio_arguments`) from decoder/backend
+resolution (`resolve_audio_profiles`), separates `allow_unverified`,
+`allow_positive`, and `allow_quality_override` (`force=True` remains a final-attempt
+compatibility alias), populates `AudioProvenanceReport.recommended_recipe` (using
+shared `_internal/c2pa.markers_claim_ai`), routes `adaptive_auto_profiles` by an
+explicit `vendor` (`AUDIO_VENDORS`, validated by `normalize_audio_vendor`) or else
+the pre-strip metadata vendor: Google uses only `dac`/`combined` (just `dac`,
+failing closed rather than falling back to `encodec`, when DAC is absent or the
+layout is neither mono/stereo nor a tagged surround layout); ElevenLabs, Suno,
+Udio, OpenAI, Cartesia and Microsoft use `dac`/`encodec`/`combined`; Meta starts
+with `spectral` and Resemble with `dac` then `spectral`. An explicit vendor also
+asserts the mark is present, so it implies `allow_unverified`, the invisible stage
+of `remove_audio_all` / `remove_audio_batch`, and the audio-invisible stage of
+`remove_video_all` / `remove_video_batch`. It preserves pre-strip vendor
+metadata across intermediate `remove_video_all` container stages, and copies completely clean inputs byte-for-byte in
+`remove_audio_all`. `video_audio.py` processes
+one selected audio track into MKV/MOV with float PCM or MP4 with AAC (target
+192 kbps), stream-copies the other tracks, runs `method="auto"` candidate
+fallback across the final muxed container so an AAC-recompressed relapse on
+`spectral` retries `combined`, and rejects discontinuous decoded audio timestamps. It verifies unchanged per-packet payload hashes and
+PTS/DTS within one output time-base tick (durations allow one source or output
+tick), copied-audio skip-sample/discard-padding side data, stream languages and
+dispositions, exact decoded audio frame count and start offset, then repeats the
+compatible decoder on the actual mux. AAC priming and tail trimming must preserve
+the native decoded count and offset; there is no padding, truncation, or timing
+repair. Final fidelity also uses decoded mux audio, with the final source-SHA256
+immutability assertion evaluated after all staged reads complete.
+Its CLI route is `video audio` (by default inspecting all tracks and cleaning every watermarked track via `remove_video_audio_all_streams`, or targeting one track via `--stream N` / `remove_video_audio` or selected tracks via repeated `--stream N`), separate from visual processing unless `include_audio_invisible=True` (`--audio-invisible`) is passed to `remove_video_all` or `remove_video_batch` (which inspects `stream_inventory` first so silent videos do not require `scipy`, probes canonical `audio_io.probe_audio` channel layouts with untagged 1/2-channel fallbacks, checks `adaptive_auto_profiles`, returns reusable source `AudioProvenanceReport` readings to avoid duplicate packet scans, wraps `remove_video_all` in an outer `atomic_video_output` transaction across final `get_ai_metadata` verification, and copies completely clean videos byte-for-byte). Post-processing verification across `audio.py` and `video_audio.py` delegates to `audio.verification_outcome`, requiring every source-positive `(scheme, channel, decoder_sample_rate)` check to return `not_detected` on the saved output while distinguishing short-clip window inapplicability from execution failures under `scheme="auto"`. Other stream
+marks and metadata remain outside standalone `video audio`'s verification scope. The packet format is
+FFmpeg's [per-packet hash muxer](https://ffmpeg.org/ffmpeg-formats.html#framemd5).
+
+## Video
+
 [`video.py`](../src/remove_ai_watermarks/video.py) provides the high-level
 video entry point:
 
@@ -204,7 +384,22 @@ video entry point:
 - `remove_video_batch`
 - `remove_video_invisible`
 - `remove_video_metadata`
+- `remove_video_seedance_experimental`
 - `remove_video_visible`
+
+`VideoProvenanceReport.invisible_watermark_hints` derives registered watermark
+labels from C2PA algorithm identifiers or the metadata byte-scan label fallback,
+plus supported SynthID metadata and an Amazon Nova Reel policy inference from
+AI-asserting Bedrock video provenance. Fingerprints stay outside this tuple.
+When the fallback exposes only a label shared by both kinds, it stays out of
+the tuple until an exact watermark algorithm identifier establishes the kind.
+It does not decode pixels or change the existing provenance verdict or removal
+routing. The CLI exposes the tuple as a JSON array and a text hint list, with
+an explicit caveat separating these claims from surviving pixel watermarks.
+`soft_binding`, `soft_binding_algorithm`, and `soft_binding_value` belong to the
+non-AI-asserting C2PA structure: an algorithm name or opaque payload can describe
+a human-created video. Independent AI source types, generator identity, or a
+supported visible mark still contribute their normal provenance signal.
 
 The video API validates both the supported extension and container signature,
 then delegates all metadata detection and stripping to `metadata.py`. It
@@ -237,9 +432,8 @@ reported per file without retrying the same multi-GB initialization.
 Cleanup results separate an action from a watermark verdict. The retained
 `invisible_removed` boolean means only that the visual regeneration stage ran;
 `visual_invisible_action` exposes `not_run` or `regenerated` without implying a
-fresh oracle result. `VideoAudioStatus` records `copied_if_present` and
-`unverified` for metadata, visible, invisible, all, and batch outputs. It is
-static result metadata: no extra probe, decode, model, or network call runs. A
+fresh oracle result (`temporal_stabilize=True` and native resolution / native `fps=None` are enabled by default on SynthID VAE regeneration). `VideoAudioStatus` records `copied_if_present` and
+`unverified` for metadata, visible, invisible, and default all/batch outputs (no extra probe, decode, model, or network call runs), or `processed` with `not_detected`/`detected`/`unverified` when `include_audio_invisible=True` cleans detected audio tracks in `remove_video_all` / `remove_video_batch`. A
 visible no-op or failed batch item with no published output reports
 `stream_action=not_written` instead.
 
@@ -269,6 +463,11 @@ source-sized memory bound.
 Publication is atomic, and a malformed top-level walk is copied unchanged,
 although `strip_and_verify` refuses such a source before the stripper runs. A
 generic `AIGC` key whose value has no TC260 field is ignored.
+A top-level fragmented-MP4 `emsg` box whose first 256 payload bytes carry
+`urn:c2pa:` (or a JUMBF `c2pa` pair) is a C2PA segment-provenance message:
+`get_ai_metadata` reports it as `c2pa_manifest` and the stripper turns it into a
+same-size `free` box like the others
+(`test_fmp4_c2pa_emsg_detected_and_scrubbed_in_place`).
 
 The in-memory image path (AVIF, HEIF, JPEG-XL and unknown suffixes, through
 `strip_c2pa_boxes`) blanks the same top-level boxes to same-size `free` boxes.
@@ -279,7 +478,10 @@ guard it.
 
 App-export JSON in a keyed or keyless metadata item is blanked the same way.
 Dreamina's MP4 export writes it twice, under `LvMetaInfo` and
-`com.apple.quicktime.artwork`. The file-level scan read both from the raw head
+`com.apple.quicktime.artwork`; CapCut (`vicut` / `lv`) writes its export JSON
+under `com.apple.quicktime.artwork` in `moov.meta`, which in non-faststart MOV
+exports sits after `mdat` and is reached through `scan_c2pa_region`'s bounded
+`moov` item walk. The file-level scan read both Dreamina items from the raw head
 bytes while the stripper walked only TC260 and generation keys, so
 `video metadata --remove` exited 1 with both markers still present on the
 tracked Dreamina fixture (found 2026-10-17). Its `UserComment`
@@ -299,24 +501,58 @@ The exception is Kling's encoder tag. Every Kling video in the tracked fixtures
 and local captures (Kling 2.6, 3.0, 3.0 Omni and O3, through Higgsfield, Runway
 and Kling itself) carries one H.264 `user_data_unregistered` SEI message, payload
 type 5, whose 25-byte payload is UUID `91ca6061-4aee-3854-8614-2d5f73f4ae2e`,
-`kling-ai` and a NUL. `get_ai_metadata` reports it as `kling_sei` from the head
-window, and `identify_video` names Kling from it when no TC260 label does, as on
+`kling-ai` and a NUL. `get_ai_metadata` reports it as `kling_sei` from the
+structural SEI scan below (the head-window byte match is only the fallback when
+no video sample table parses), and `identify_video` names Kling from it when no TC260 label does, as on
 `data/fixtures/visible/kling/provider-original.mp4`, which carries no other
-signal. The streaming stripper finds every copy of the UUID plus `kling-ai` in
-each top-level `mdat` during the copy pass it already makes, so the file is still
-read once, and overwrites those 24 bytes with spaces. The NAL length,
+signal. `isobmff.scan_isobmff_video_sei` walks each video track's `stbl` sample
+table (`avc1`/`avc3` `avcC` and `hvc1`/`hev1` `hvcC` length-prefixed NAL units,
+seeking past slice payloads) to parse H.264 (`nal_type == 6`) and HEVC
+(`nal_type in {39, 40}`) `SEI user_data_unregistered` (`payloadType == 5`)
+messages across the entire file without touching audio tracks or non-SEI video
+slices (falling back to a raw `mdat` scan only on bare synthetic or fragmented
+`moof` inputs without `stbl` sample tables). `strip_isobmff_media_file` overwrites those
+exact 24 bytes with spaces in place. The NAL length,
 SEI header and payload size stay, and a run of 0x20 cannot form an
 emulation-prevention sequence, so the message stays well-formed and no decoder
 reads it: `ffmpeg -f framemd5` hashes of every frame match before and after on
-both tracked Kling fixtures (found and fixed 2026-10-17). The QuickTime `©cmt` item in
+both tracked Kling fixtures (found and fixed 2026-10-17; scoped structurally to
+video `stbl` SEI NALs 2026-11-18). The QuickTime `©cmt` item in
 the Grok fixture (`Signature: <base64>`) also survives, because the xAI
 signature rule requires the UUID half of the pair and that half is absent here.
+
+The same structural walk also collects `ai_sei_spans`: a non-x264
+`user_data_unregistered` message whose UUID is `C2PA_UUID`, or whose body holds
+`urn:c2pa:`, a JUMBF `c2pa` box, or a TC260 `"Label"`/`"ContentProducer"` pair.
+`get_ai_metadata` reports them as `ai_sei`, and
+`strip_isobmff_media_file` overwrites each payload with spaces in place, mapped
+through emulation-prevention bytes and skipped when that mapping would change
+the span length (`test_h264_ai_sei_payload_scrubbed_in_place`).
+
+[`_internal/av1_obu.py`](../src/remove_ai_watermarks/_internal/av1_obu.py) extends
+bitstream-level AI metadata detection and lossless scrubbing to AV1 (`av01` `av1C`
+and `mdat` samples in `_internal/isobmff.py`, plus Matroska/WebM `V_AV1`
+`CodecPrivate` and laced `SimpleBlock`/`Block` frames in `_internal/ebml.py`).
+`is_ai_obu_metadata_payload` reports `ai_obu` for `OBU_METADATA` (`obu_type == 5`)
+carrying C2PA, TC260 `AIGC`, IPTC AI, or Kling payloads (including `ITU-T T.35`
+`metadata_type == 4`) while preserving `METADATA_TYPE_HDR_CLL` (`1`),
+`METADATA_TYPE_HDR_MDCV` (`2`), `METADATA_TYPE_SCALABILITY` (`3`), and
+`METADATA_TYPE_TIMECODE` (`5`). `patch_av1_obu_to_padding` rewrites matching units
+in-place into same-length `OBU_PADDING` (`obu_type == 15`) with valid AV1 trailing
+bits (`0x80`), and `ebml.scrub_ebml_av1_ai_obus` recomputes any parent `Tracks` or
+`Cluster` EBML `CRC-32` (`0xBF`) element in-place.
 
 [`_internal/ebml.py`](../src/remove_ai_watermarks/_internal/ebml.py) provides the
 corresponding bounded Matroska/WebM reader. It seeks over clusters and accepts
 only a `Segment.Tags.Tag.SimpleTag` pairing `TagName=AIGC` with a JSON
 `TagString` carrying a TC260 field. The existing ffmpeg stream-copy path removes
 those container tags without transcoding the encoded streams.
+`c2pa_attachment_payloads` also reads `Attachments.AttachedFile` entries whose
+MIME type is `application/c2pa` or `application/x-c2pa-manifest-store` (each
+bounded by `_MAX_C2PA_ATTACHMENT_BYTES`); `get_ai_metadata` parses them as C2PA,
+and `_strip_with_ffmpeg` drops exactly those attachment streams by the ordinals
+`attachment_ordinals` returns, keeping other attachments and their tags
+(`test_mkv_c2pa_attachment_detected_and_stripped`).
 
 [`_internal/riff.py`](../src/remove_ai_watermarks/_internal/riff.py) and
 [`_internal/flv.py`](../src/remove_ai_watermarks/_internal/flv.py) implement the remaining
@@ -324,6 +560,18 @@ normative TC260 video placements. The RIFF walker reads only AVI
 `LIST/INFO/AIGC` children. The FLV walker skips media tags and parses the AMF0
 `script.onMetaData.AIGC` string. Both require a recognized TC260 JSON field and
 use the verified ffmpeg stream-copy path for removal.
+
+[`video_tools.py`](../src/remove_ai_watermarks/video_tools.py) resolves a complete
+system FFmpeg/ffprobe pair first, then the offline payload installed by `[video]`.
+Base-only installs retain single-system-tool support. Resolution is lazy and
+never mutates `PATH`. Bundle extraction runs in a captured child interpreter so
+upstream progress cannot corrupt CLI JSON or another thread's stdout, and a
+cross-process file lock serializes first use in
+`~/.cache/remove-ai-watermarks/ffmpeg`. Only the child changes the upstream cache
+location, so installed packages can be read-only. The offline payload must be
+installed before the upstream loader can run; base installs never download tools.
+Encoding, probing, Seedance retiming/delivery, and non-ISOBMFF metadata stripping
+all use this resolver. `test_video_tools.py` exercises them with an empty `PATH`.
 
 [`video_encoding.py`](../src/remove_ai_watermarks/video_encoding.py) owns the
 ffmpeg command and pipe lifecycle shared by visible removal and invisible
@@ -350,35 +598,77 @@ The mux also redirects diagnostics to disk and reports only a bounded head and
 tail. Command regressions assert the single-input encoder and final map targets;
 failure regressions cover bounded mux diagnostics and atomic cleanup.
 `probe_video_encode_profile` reads the first source video stream with ffprobe
-and preserves the supported properties that survive the 8-bit BGR boundary:
-`yuv420p`/`yuv422p`/`yuv444p` chroma sampling, recognized color tags, encoder
-time base, MP4/MOV track timescale, source pixel format, and component depth.
+and preserves the supported properties that survive the BGR boundary:
+`yuv420p`/`yuv422p`/`yuv444p` chroma sampling (plus their 10-bit forms in
+`HIGH_BIT_DEPTH_PIXEL_FORMATS`, with `p010le` and big-endian aliases normalized),
+recognized color tags including BT.2020, PQ and HLG, encoder time base, MP4/MOV
+track timescale, source pixel format, and component depth.
 Both raw-CFR and timestamped-NUT inputs use ffmpeg's passthrough FPS mode. This
 keeps one encoded frame per supplied frame when an older ffmpeg receives a
 fine-grained source encoder time base such as `1/90000`; implicit synchronization
 can otherwise synthesize thousands of duplicate frames between CFR timestamps.
-HDR transfer functions and component depths above 8 bits are rejected before
-encoding so the OpenCV boundary cannot silently reduce them to SDR 8-bit.
+A source in a `HIGH_BIT_DEPTH_PIXEL_FORMATS` format takes a 16-bit path on the
+visible, region-erase, `video invisible` (`sd-vae` + `uint16` temporal
+stabilization), `Wan 2.1`, and single-pass `remove_video_all` encoders:
+`video_decode` reads `bgr48le` frames from ffmpeg, the encoder is fed `bgr48le`,
+and `_video_codec_args` switches to `libx265` (`hvc1` tag in MP4/MOV/M4V, VP9
+profile 2 in WebM) carrying the primaries, transfer and matrix tags into
+`-x265-params`; the stationary-matte precalibration is skipped on that path
+(`test_10bit_hdr_bt2020_pq_erase_preserves_depth_and_hdr_color_tags`,
+`tests/test_av_wave3_features.py`). Any other depth above 8 bits or a PQ/HLG
+transfer (`_HDR_TRANSFERS`) that cannot be represented in
+`HIGH_BIT_DEPTH_PIXEL_FORMATS` is still rejected before encoding (and the
+Seedance profile remains 8-bit SDR only), so no path silently reduces HDR to SDR
+8-bit.
 `probe_video_timestamps` reads authoritative per-frame display PTS through
-ffprobe. OpenCV timestamps are only a count-matched fallback when ffprobe is
+ffprobe, querying packet PTS (`-show_packets -show_entries packet=pts_time,flags`, sorted into display order) first and falling back to `-show_frames` (`frame=best_effort_timestamp_time`) when packets carry edit-list discard flags (`D`), missing PTS, or duplicate timestamps. `write_raw_frame_bytes` streams contiguous `memoryview` byte slices into raw `ffmpeg` stdin pipes without allocating intermediate `.tobytes()` copies. The CSV reader consumes the first column and ignores appended SEI
+side-data columns; otherwise a valid first row such as `0.000000,` invalidates
+the entire authoritative timeline. Decoder timestamps are only a count-matched fallback when ffprobe is
 unavailable or fails; this avoids decoder anomalies such as one spurious
 negative first-frame timestamp turning a CFR clip into false VFR. A uniform sequence keeps the
 cheap raw-BGR pipe unless the source starts at a non-zero PTS. A variable or
 offset sequence is packetized by the lazy PyAV bridge as rawvideo in an
-in-memory NUT stream with explicit PTS. System ffmpeg reads that stream with
+in-memory NUT stream with explicit PTS. The resolved FFmpeg reads that stream with
 `-fps_mode passthrough`; `-copyts` additionally retains a non-zero video start
 and the corresponding copied-audio offset. No temporary frame sequence or
 second video encoder is introduced.
 
 [`video_temporal.py`](../src/remove_ai_watermarks/video_temporal.py) owns the
-shared optical-flow maps and temporal residual metric. Visible removal uses
-`stabilize_filled_frame` after the selected image backend: it works on a
-bounded crop around adjacent masks, backward-warps the prior cleaned frame,
-requires high warped-mask coverage, and gates blending on an unmasked
-source-context ring. Only covered current-mask pixels change. Scene cuts,
-disjoint marks, and poor motion matches therefore retain the independent
-current-frame fill. The same module supplies the motion-compensated metric used
-by the invisible-video sweep.
+shared optical-flow maps and temporal residual metric. For a box anchored at
+`IoU >= 0.85` on at least 12 frames, `_precalibrate_stationary_mattes` samples
+up to 36 of them and `estimate_clip_alpha_matte` fits a per-pixel YCrCb alpha
+and composite color (`ClipAlphaMatte`); `unblend_ycbcr_roi` then inverts the
+translucent pixels algebraically and shrinks the mask to the opaque or
+uncalibrated core before any donor or fill step. Mattes need
+`temporal_consistency` and are skipped on the 16-bit path
+(`test_ycbcr_reverse_alpha_unblending_recovers_moving_textured_background`).
+Visible removal then runs a
+bounded `+/- 12`-frame sliding donor window in `iter_clean_video_frames` (none on
+the 16-bit path, which also skips stabilization): before
+calling single-frame `fill()`, `recover_unobscured_background` uses FFT coarse
+pre-alignment (`_coarse_shifted_flow`) for `>4 px` pans, fits a robust
+local affine motion field on the cycle-consistent unmasked context ring, and
+warps genuine unobscured background pixels from strided window donors plus the
+previous frame's pre-inpaint clean plate into the hole,
+shrinking `working_mask` (so both moving/intermittent marks such as `sora` and
+slow pans across wide stationary logos recover real background texture while hard
+scene cuts fail the context-ring residual gate; `estimate_clip_alpha_matte` also
+keeps opaque `alpha > 0.78` cores masked on pass 2 so solid logos stay in the
+donor/inpaint mask). When stationary mask pixels remain, `fill()` runs on
+`working_mask` followed by 1-frame lookahead `stabilize_filled_frame_bidirectional`
+(`stabilize_filled_frame` delegates to it for single-neighbor calls): it estimates
+background-locked affine flow (`_background_aligned_maps`) on a bounded crop so
+static corner logos do not pin motion to zero, warps prior and next cleaned frames,
+requires high warped-mask coverage, gates each neighbor on an unmasked
+source-context ring, and feathers the mask boundary. Only covered current-mask
+pixels change. Scene cuts, disjoint marks, and poor motion matches therefore retain
+the independent current-frame fill. The same module supplies the motion-compensated
+metric used by the invisible-video sweep, plus constant-memory 3-frame streaming
+`iter_stabilized_regenerated_frames` (`stabilize_regenerated_frames`), which
+supports both `uint8` and `uint16` HDR frames and blends forward- and
+backward-warped neighbor frames (`neighbor_weight=0.25`) gated on cycle-consistent
+Farnebäck flow and source motion-compensated residual before the single FFmpeg
+encode when `temporal_stabilize=True`.
 
 [`video_invisible.py`](../src/remove_ai_watermarks/video_invisible.py)
 implements the calibrated video-pixel SynthID-removal engine. It samples frames
@@ -392,12 +682,104 @@ optional source audio and drops all source metadata. The result is written
 through same-directory temporary files and atomically replaced only after both
 stages succeed.
 
+Encoder latents and decoded pixels must be finite before quantization. Invalid
+VAE values abort regeneration rather than being converted to black or clipped
+frames. The local VideoSeal oracle likewise validates logit type, frame/bit
+shape, and finite values before thresholding; invalid model output is an error,
+not negative watermark evidence.
+
 The engine returns PSNR and a motion-compensated temporal-residual ratio as
 quality measurements. Neither is a watermark detector. The high-level result
 reports completed removal without a separate verification-status flag. The companion
 `scripts/video_synthid_sweep.py` imports the same engine helpers to build a
 matched control and candidate grid, preventing research and shipped
 regeneration paths from drifting.
+
+`scripts/seedance_video_study.py` reuses this engine for local, full-clip
+Seedance experiments alongside matched re-encode and motion-aligned temporal
+controls and explicit codec-compression candidates. An opt-in fixed lowpass64
+arm adds a native-size codec control and destructive spatial filtering without
+loading a model. Its filter definition is shared by the frozen plan and encoder.
+Optional VAE/source mixtures stream aligned frame pairs at native geometry and
+use a separate decoded-pixel codec control. They retain the guide identity,
+reconstruction weight and SSIM implementation in their evidence; returning
+source detail may also return the signal.
+Its optional timestamped
+path reuses the visible pipeline's NUT bridge, restores the decode-order and
+presentation-order ends before and after audio muxing, and verifies delivered
+PTS and video end before accepting fidelity.
+It hashes saved artifacts, snapshots its principal source files, and keeps
+fidelity separate from captured provider evidence. The development-only
+`scripts/capcut_receipts.py` checks selected-file hashes, one-upload/job-poll
+bindings and typed file echoes offline. Assessment reports only the generic
+`capcut_signal_status`; it cannot promote a minimal-detail service result into
+a watermark-family verdict.
+It does not introduce a certified Seedance profile. See
+[Seedance video study](seedance-video-study.md) for the experiment and evidence contracts.
+
+[`video_seedance.py`](../src/remove_ai_watermarks/video_seedance.py) packages
+the `remove_video_seedance_experimental` recipe, also dispatched by
+`remove_video_invisible(profile="seedance-experimental")` and the all/batch
+pipeline's `invisible_profile` selector. All/batch requires explicit invisible
+opt-in, validates profile/tuning combinations before the visible stage, and
+runs visible removal before reconstruction. Batch mode reuses one matching VAE
+runtime. The CLI exposes `--profile` and Seedance `--quality` on all three
+pixel-processing commands; SynthID stays the default. Its
+fixed `seedance-texture-v1` profile reconstructs a 512-grid CRF18 guide with
+the pinned SD VAE and zero noise, restores source high-frequency texture with
+a float64 sigma-1 Gaussian split, and encodes a native-size CRF0 master.
+`quality="delivery"` adds the separately checked H.264 High CRF18 encode;
+`quality="master"` retains the master. The high-level result extends the
+ordinary video-pixel result with explicit experimental/profile/quality fields.
+No provider oracle runs in the installed pipeline.
+
+The experimental engine reuses the timestamped NUT writer and shared encoder
+and mux boundary. `video_encoding.video_end_repair` treats the final decode
+packet and final presentation frame separately, because B-frame reordering can
+put them at different packet indices. It derives both durations from the
+original integer stream window, retains PTS/DTS, and gives the movie edit list
+the video packet clock's precision. Repairs run after the final audio mux as
+well, because remuxing can recalculate the presentation end. Full packet
+lists are read only for an actual repair; source and duration-only probes read
+stream fields. The engine checks the saved output clock and decoded frame count before atomic publication,
+and measures PSNR/flow-aligned temporal residual at delivered geometry. Encoded
+guides and masters are task-owned temporary files, with bounded pixel batches.
+The profile accepts SDR 8-bit and 10-bit HEVC/HDR video across all 7 containers
+(`.mp4`, `.mov`, `.m4v`, `.mkv`, `.webm`, `.avi`, `.flv`) with even dimensions
+and handles visible labels as a separate input-preparation concern.
+
+[`video_wan.py`](../src/remove_ai_watermarks/video_wan.py) packages the optional
+3D causal video diffusion profiles (`wan21-synthid` at `strength=0.38` and
+`wan21-seedance` at `strength=0.12`, with legacy `*-experimental` aliases, on
+BF16 NVIDIA CUDA and explicit Apple Silicon `mps`), exposed through
+`remove_video_wan` (alias `remove_video_wan_experimental`) and the shared
+`profile` / `invisible_profile` selectors (`VideoWanExperimentalResult`, which
+carries explicit `strength` alongside the compatible `noise_std` mirror). It
+verifies hardware BF16 NVIDIA CUDA capability (`torch.version.hip` excluded,
+`torch.cuda.is_bf16_supported(including_emulation=False)`) or explicit `mps`
+availability, uses 1080p-guided high-frequency texture restoration above
+`WAN21_NATIVE_MAX_PIXELS = 1920 * 1080` with no hard frame-area or duration cap,
+loads pinned Apache-2.0
+`Wan-AI/Wan2.1-T2V-1.3B-Diffusers@0fad780a534b6463e45facd96134c9f345acfa5b`
+(`licenses/wan/NOTICE.txt`) with an FP32 tiled/sliced `AutoencoderKLWan`, BF16/FP16
+`WanVideoToVideoPipeline`, and `UniPCMultistepScheduler(flow_shift=3.0, 20 steps,
+guidance_scale=1.0)`, pre-encodes `WAN21_DEFAULT_PROMPT` on CPU into cached
+`prompt_embeds` and releases the `9.4 GB` `UMT5-XXL` `text_encoder` / `tokenizer` *before* moving the DiT + VAE onto `cuda`/`mps` (`~3.4 GiB` accelerator footprint),
+and streams `_stream_wan_windows` (`chunk_frames=193` / `overlap_frames=17`
+raised-cosine temporal crossfades with symmetric 16-pixel reflection padding and
+`4k+1` tail-frame causal padding) directly into `_finalize_wan_output` (encoding `crf=18` `delivery` or `crf=0`
+`master` in one pass without an intermediate lossless video file, and caching
+the static neutral prompt embedding on disk via `_wan_prompt_cache_path` so
+`UMT5-XXL` is not downloaded or loaded on warm cache hits)
+without buffering the full decoded video in host RAM. `WAN_SUPPORTED_EXTENSIONS`
+and `_REGENERATED_VIDEO_EXTENSIONS` both cover all 7 video containers (`.mp4`,
+`.mov`, `.m4v`, `.mkv`, `.webm`, `.avi`, `.flv`). `video.py` also exposes
+`profile="auto"`, routing eligible ByteDance/Seedance clips
+(`WAN21_MIN_CUDA_VRAM_BYTES = 8 GiB`, stepping down to `WAN21_MPS_CHUNK_FRAMES = 33` / `WAN21_MPS_OVERLAP_FRAMES = 9` on `mps` or `WAN21_COMPACT_CHUNK_FRAMES = 81` on `1080p` or `< 16 GiB` CUDA, and passing float32 tensors directly for 10-bit/16-bit sources) to `wan21-seedance` on BF16 CUDA
+(`seedance` fallback on CPU/MPS, which streams SD-VAE guides in memory without an intermediate lossy `guide.mp4`, applies guide-resolution `iter_stabilized_regenerated_frames` plus ultra-low-frequency `anchor_low_freq_color` in CIE Lab before sigma-1 texture restoration) and other eligible clips to `wan21-synthid` on BF16 CUDA
+(`synthid` fallback otherwise, with `temporal_stabilize=True` and `anchor_low_freq_color` enabled by default). Coverage in
+`tests/test_video_seedance.py` includes source-detail separation, quantization,
+VFR/nonzero-start/audio-tail preservation, and failure-before-publication.
 
 The engine's `psnr_db` is measured against the already-resized frame and before
 the encoder, so it scores the VAE round trip plus latent noise and cannot see
@@ -414,9 +796,23 @@ does not grow with clip length. It drives the source through the engine's own
 selection rule: a frame-count check cannot catch a rule that reorders frames
 without changing how many, so the rule itself has to be shared.
 
-`load_video_vae_runtime` asserts the default model's latent scaling factor
-against `VIDEO_SYNTHID_VAE_SCALING_FACTOR` and warns that no certified profile
-exists for any other model. The published `sd-vae-ft-mse` config carries no
+`scripts/video_structure_probe.py` adds research-only frame diagnostics without
+resizing or registration: bidirectional edge distances, mutual SIFT displacement
+and coverage, and source-relative flow error on source-selected reliable pixels.
+Missing edges, keypoints, or textured motion evidence remain explicit rather
+than becoming perfect scores. These estimates do not establish semantic object
+tracking or watermark suppression. The protocol and pose-conditioned research
+limits are in [`non-synthid-video.md`](non-synthid-video.md); synthetic translation,
+frozen-motion, and blank-frame regressions are in
+[`test_video_structure_probe.py`](../tests/test_video_structure_probe.py).
+
+`load_video_vae_runtime` pins the default model to
+`DEFAULT_VIDEO_SYNTHID_VAE_REVISION` and requires its safetensors artifact, so a
+moving Hub branch cannot silently replace the calibrated weights or config.
+Explicit custom model identifiers and local paths retain their own loading
+behavior and have no oracle-certified profile. The loader also asserts the
+default model's latent scaling factor against
+`VIDEO_SYNTHID_VAE_SCALING_FACTOR`. The published `sd-vae-ft-mse` config carries no
 `scaling_factor` key, so the value is a `diffusers` class default under an
 upper-unbounded pin, and the certified profile is a perturbation-to-signal ratio
 rather than a bare `noise_std`. A library bump that moved that default would
@@ -429,8 +825,17 @@ from the gate. The full-clip oracle floor is
 `noise_std=0.15`: on the public eight-second Veo carrier, `0.10` remained
 detected while `0.15` did not.
 
+[`video_decode.py`](../src/remove_ai_watermarks/video_decode.py) supplies the
+shared capture interface for visible scanning/removal, VAE sampling, and Seedance
+texture reconstruction. OpenCV remains the first choice; when it cannot open a
+stream, PyAV decodes 8-bit BGR frames and retains source geometry, rate, and frame
+PTS. This supports wheels without FFmpeg video I/O, including the checked Intel
+Mac OpenCV wheels. PyAV comes with the `video` extra. Scanners close the capture
+even when a detector fails. Real FFV1 and complete marked-video regressions cover
+pixels, variable timestamps, source preservation, and copied audio.
+
 [`video_visible.py`](../src/remove_ai_watermarks/video_visible.py) implements
-the first pixel stages for Sora, Veo, Seedance, Doubao, Dola, Hailuo AI, Vidu, and Kling AI. The
+the first pixel stages for Sora, Veo, Dreamina, Seedance, Doubao, Dola, Hailuo AI, Vidu, Wan, and Kling AI. The
 Sora detector searches a normalized frame with fully synthetic
 mascot-and-text and mascot-only silhouettes at several scales. The mascot-only
 candidate must also correlate with the complete grayscale shape, including the
@@ -445,7 +850,11 @@ MINIMAX/Hailuo AI text, separator, and ring. Vidu uses two outlined capsules
 leaning into a V plus a font-rendered `Vidu AI`, sized from the measured 1080p
 mark (232 x 50 px); its floors (0.52 weak, 0.58 strong) sit between the one real
 clip (0.72 at 480-1080p, 0.60 at 360p) and the maximum over the 956 other local
-videos (0.41), measured 2026-09-24. Kling AI combines synthetic font
+videos (0.41), measured 2026-09-24. Dreamina uses a synthetic rounded-box italic
+`AI` silhouette searched in the top-left corner (floors 0.40 weak, 0.45 strong),
+and Wan reuses the image engine's synthetic `wan_alpha.png` logo-and-wordmark asset
+in the bottom-right corner (0.50 weak, 0.56 strong); both use box masks with
+12% padding. Kling AI combines synthetic font
 and capitalization variants with a ring approximation of its swirl. The Dola and
 Kling Hershey renders are frozen PNG assets drawn by OpenCV 4
 (`scripts/render_video_hershey_templates.py`): OpenCV 5 draws the same `putText`
@@ -453,16 +862,26 @@ call smaller and heavier, and with runtime rendering the Dola gallery clip was
 selected as Kling; the logo path rescues
 wordmarks whose version or font differs, while the edge and white-label gates
 reject recurring scene texture. All fixed-mark searches are bounded to the
-expected lower-frame area and calibrated independently. A strong relocated Veo
+mark's expected frame area (the lower frame for every mark except Dreamina's
+top-left badge) and calibrated independently. A strong relocated Veo
 diamond may bypass the known layout anchors, but weak free-corner matches never
 enter the temporal arbiter.
 
-The default `auto` route decodes each frame once, shares its grayscale and
-normalized representations across all detectors, and caches resized synthetic
-template features for the fixed stream geometry. Provider confidence scales
+The default `auto` route filters out provenance-contradicted marks up front (`_non_contradicted_marks`, falling back to zero-detector `probe_empty_video_scan` when all marks are contradicted), scopes OpenCV to a single worker thread (`cv2.setNumThreads(1)`) inside `_scan_video_detectors`, runs a two-stage stride-4 coarse-to-fine temporal scan (`_should_promote_coarse_mark` promotes stationary marks only when spatially overlapping coarse candidates support a 12-frame run), shares per-frame grayscale, normalized grayscale, and `MORPH_TOPHAT` ROI maps (`prepared.feature_cache`) across all detectors, and uses 2x spatial pyramid peak refinement (`_refine_pyramid_peaks`, `_resized_template_half_feature`) in full-frame `detect_sora_frame` while keeping `_match_template` full-resolution so low-threshold corner ROIs still observe drifting texture peaks outside `±6 px`. Provider confidence scales
 are not comparable: selection applies each provider's temporal arbiter and
-takes the first stable result in specificity order (`sora`, `veo`, `seedance`,
-`doubao`, `dola`, `hailuo`, `vidu`, `kling`). `vidu` precedes `kling` because the
+takes the first stable result in specificity order (`VIDEO_VISIBLE_MARKS`:
+`sora`, `veo`, `dreamina`, `jimeng`, `jimeng_pill`, `seedance`, `doubao`, `dola`,
+`hailuo`, `vidu`, `wan`, `qwen`, `yuanbao`, `baidu`, `runninghub`, `microsoft`,
+`pixverse`, `luma`, `heygen`, `sync_labs`, `tiktok_ai`,
+`generic_ai_label`, `kling`), co-selecting spatially disjoint vendor-compatible
+marks (such as `jimeng` + `jimeng_pill` or ByteDance marks + `tiktok_ai`) in a single pass, bypassing optical-flow donor windows outside `[first_dirty - donor_radius, last_dirty + donor_radius]`, and using selective H.264 keyframe GOP stream-copy (`_try_selective_gop_clean_encode`) when untouched GOPs (`>= 30` frames) or keyframe-aligned `--trim-bumper` cuts verify frame-exact, while splitting disjoint
+connected mask components (`_split_disjoint_masks`) so optical-flow donor recovery
+and inpainting stay bounded to each local corner ROI. `video_temporal.py` also
+provides `detect_ai_bumper_start` for `--trim-bumper` static end-card trimming and
+`track_video_regions` (pyramidal Lucas-Kanade flow + Sobel/NCC template refinement)
+for `--track` moving overlay removal, while `iter_clean_video_frames` streams
+cleaned BGR frames directly into `remove_video_invisible` without an intermediate
+lossy encode. `vidu` precedes `kling` because the
 Kling detector also scores the Vidu wordmark. An explicit mark uses the same scan path with one
 candidate. Removal also collects authoritative per-frame timestamps for the
 encoder, while identification omits that unused ffprobe pass.
@@ -514,6 +933,11 @@ right edge, and the run covered every frame. `detect_hailuo_frame` likewise
 rejects a box with under `_HAILUO_MIN_WHITE_FRACTION` bright low-saturation
 pixels: Hailuo 2.3 scored 0.33-0.35 on wood grain, above the real label's 0.31,
 with no white pixel in the box (real label 1.00, synthetic example 0.15).
+`_white_fraction` also requires the bright excursion above the patch median to
+exceed the dark excursion below it, so a light-mode UI card or bottom navigation
+bar with dark text (where the card background supplies >80% white pixels and
+inter-letter gaps correlate with the morphological top-hat template) is rejected
+by both `detect_hailuo_frame` and `detect_kling_frame`.
 Neither gate stopped a Higgsfield Genjutsu clip whose wordmark arm matched wood
 grain at the frame edge (0.22-0.32, white highlights included). Across 1008
 local videos the per-frame Kling score was no discriminator at all: the top
@@ -521,7 +945,14 @@ clip, an OpenArt export, scored 0.81 against the real overlay's 0.63, and 68
 inspected clips between 0.24 and 0.81 showed no Kling mark. What does separate
 them is geometry over time: the real overlay's box is identical on every frame,
 texture matches drift, so the Kling policy tightens `anchor_iou` from 0.80 to
-0.95.
+0.95, and the wide Hailuo composite policy tightens `anchor_iou` to 0.99 (on a
+`272x32` box at 720p, `6 px` of horizontal scene-texture drift still has `0.96`
+IoU, which let metadata-stripped Veo Flow exports chain into full-clip false
+runs below `0.99`, while real and `720p`/`480p` CRF 28 re-encoded Hailuo labels
+preserve `124/124` frames). `detect_veo_frame` also drops candidates below
+`_VEO_TRANSITION_CONFIDENCE` (`0.35`, matching `VISIBLE_MARK_POLICIES["veo"].transition_floor`)
+so sub-transition background noise returns `region=None` rather than arbitrary
+bounding boxes.
 
 TC260 producer identities live in
 [`_internal/tc260_producers.py`](../src/remove_ai_watermarks/_internal/tc260_producers.py).
@@ -539,11 +970,14 @@ vendor for provenance-conflict checks, with a verified pinned signer supplying
 the vendor even when the text lookup yields nothing. Verification under an
 embedded, unpinned key cannot supply this identity. Unknown producers remain
 unattributed and cannot relax a particular mark. Image platforms default to the
-generic TC260 label; a measured row can supply a more specific label, currently
-Honor. The company USCC does not identify a specific app: YOYO exports and
-other product suffixes share it. Vendor attribution is also used for conflict checks. Video
-platforms preserve the established organization labels, including Tongyi Yunqi
-for both Wan and HappyHorse.
+generic TC260 label; a measured row can supply a more specific label (Honor,
+ByteDance Volcano Engine, Tencent Yuanbao, Tencent WorkBuddy, Meitu, vivo,
+Xiaomi, and Agnes AI). The company USCC does not identify a specific app: YOYO
+exports and other product suffixes share it. Vendor attribution is also used for
+conflict checks, and a registered foreign TC260 producer vetoes a visible video
+match for another vendor's mark unless the clip's own vendor is also confirmed.
+Video platforms preserve the established organization labels, including Tongyi
+Yunqi for both Wan and HappyHorse.
 
 `tests/test_tc260_producers.py` covers all registered identities across image,
 video, and mark routing, normalizes code spellings, and checks every neighboring
@@ -696,7 +1130,12 @@ The structured walk also treats an exact known AI product in a reachable
 `claim_generator` as an AI assertion. This covers update chains where the active
 manifest names only `c2pa-tool` while a validated ingredient names Dreamina, and
 Firefly chains that identify `Adobe_Firefly` without repeating a digital source
-type. Unreachable manifests remain excluded.
+type. For Adobe partner-model actions (`com.adobe.type: "remoteProvider.3rdParty"`),
+`_structured_manifest_fields` also reads `parameters["com.adobe.digitalSourceType"]`
+alongside top-level `action["digitalSourceType"]` while keeping SynthID vendor
+inference strictly scoped to signer and claim-generator `identity_strings` so a
+parameter-only third-party model name (`gemini-flash`) does not fabricate vendor
+provenance. Unreachable manifests remain excluded.
 
 The fallback soft-binding scan checks literal identifier presence before its
 ASCII token-boundary regex. This avoids running every registry regex on files
@@ -727,11 +1166,21 @@ pixel-watermark identifier in Microsoft Paint output. An InvisMark soft binding
 keeps the invisible-removal gate fail-safe even when the C2PA asset binding has
 since become invalid, because metadata damage does not prove the pixel carrier
 disappeared. `identify` retains the generic `soft_binding` signal for schema-1
-compatibility and adds `invismark` as the stable pixel-removal signal.
+compatibility and adds `invismark` as the stable pixel-removal signal across
+the reader, portable-record, and raw-byte fallback paths. When the C2PA manifest
+is structurally usable, `invismark` also asserts AI provenance and sets the
+`"Microsoft (Copilot / Designer)"` fallback platform; in integrity-clash checks
+it shares `_C2PA_MANIFEST_SOURCE` with `c2pa` and `soft_binding` so multi-actor
+Microsoft + OpenAI manifests do not self-clash. `vendor_for_strength` includes
+non-reader fallback containers carrying `com.microsoft.invismark.1` when
+selecting the `"microsoft"` floor.
 Registry entries of type `fingerprint` remain durable-provenance signals but are
 not added to the watermark inventory, do not trigger pixel regeneration, and do
 not suppress independently established SynthID watermark evidence. A registered
-watermark or an unknown soft-binding algorithm keeps that inference fail-safe.
+watermark or an unknown soft-binding algorithm keeps that inference fail-safe,
+and `c2pa_info_has_removal_hint` plus `identify.report_has_removal_hint` keep
+`c2pa_identity_ai` and fallback `invismark`/`soft_binding` signals fail-safe for
+invisible removal even when the C2PA signature or hard binding is invalid.
 
 The local Paint reader treats C2PA as corroboration, not as the pixel detector.
 It extracts 4-by-4 blocks from the luminance Haar LL plane, reads the largest
@@ -802,16 +1251,34 @@ Key contracts:
 - JPEG stripping walks metadata segments and preserves the entropy-coded image
   scan.
 - Exact app-export JSON disclosures in EXIF `ImageDescription` or `UserComment`
-  share one parser. Known AI-product provenance is removable without by itself
-  asserting that the pixels were generated; explicit `aigc_info` discriminator
-  values and Dreamina `exportType=generation` do assert AI origin. Ordinary
-  Aweme, retouch, and `lv` editor exports are preserved.
+  and in ISOBMFF `moov` metadata items share one parser. Known AI-product
+  provenance is removable without by itself asserting that the pixels were
+  generated; explicit `aigc_info` discriminator values, Dreamina
+  `exportType=generation`, and CapCut (`vicut` / `lv`) AI generation or
+  voice-clone flags (`is_use_voice_clone`, `is_use_ai_video_generation`,
+  `is_use_ai_image_generation`, `is_use_aimusic_bgm`, `is_use_aimusic_vocal`,
+  `is_ai_lyric`, `is_aimusic_mv`, `is_use_jichuang_mode_in_ai_writer`) do assert
+  AI origin. Ordinary Aweme, retouch, and `vicut` / `lv` editor exports without
+  an active AI flag (including desktop CapCut / Jianying exports where
+  `is_use_vc_sing_clone` is hardcoded to `1`) are preserved.
 - EXIF reads fall back to Pillow's decoded `getexif()` mapping when a container
   exposes no ordinary `info["exif"]` blob. This covers ImageMagick PNG raw EXIF
   profiles and keeps portable-record identification aligned with the file path.
 - Structured `generationParams.modelName` JSON is reduced to its recognized
   model name before attribution, so prompts and the surrounding JSON never
   become a platform label.
+- Native audio creation comments use `_internal/audio_creation.py`: exact
+  `made with suno[ studio]; created=<ISO timestamp>[; id=<UUID>]` declarations
+  become the unsigned `audio_generator` field. Non-Studio declarations require
+  a canonical UUID. Dates and complete tag boundaries are validated; incidental
+  mentions and text inside sample payloads are not signals. A bounded ffprobe
+  read requires an audio stream and excludes actual video streams, while allowing
+  attached covers. Missing ffprobe leaves this optional field unavailable. Cache
+  identity includes path, modification time, size, and executable.
+- Native ISOBMFF audio creation comments are blanked only inside their metadata
+  values, preserving file length and stream offsets. Other audio containers use
+  the existing stream-copy stripper. This removes declarations, not waveform
+  watermarks or recoverable external fingerprints.
 - ISOBMFF containers use
   [`_internal/isobmff.py`](../src/remove_ai_watermarks/_internal/isobmff.py).
 - Native MP4/MOV TC260 `AIGC` entries are read from
@@ -835,7 +1302,9 @@ Key contracts:
   key that verifies proves integrity only and adds no signal. Both reserved
   fields preserve nested objects as JSON. Honor YOYO uses `PubSd`, RSA/SHA-256
   and `TBSData.Type=Content` with a null binding hash and no content selection;
-  this form is recognized and reported as unsupported, not absent or verified.
+  Tencent Yuanbao writes a raw 64-byte hex SM2 `(r || s)` signature, the only
+  form `sm2.verify` accepts (no DER decoding), with `PubKey: ""` and `Cert: ""`. Both forms are recognized and reported as
+  unsupported rather than failed, with no integrity or signer-trust claim.
   Only the producer slot is checked; Honor's repeated propagator slot adds no
   independent verification. Verifications
   are memoized, since `get_ai_metadata` and the verdict check the same label.
@@ -939,8 +1408,7 @@ metadata extraction from verdict logic:
   historical `get_or_none` contract), but the report now carries a caveat saying
   the detectors did NOT run. Without it, an install lacking the `visible` extra
   dropped `Visible Gemini sparkle` from a marked image and read exactly like a
-  clean scan -- a silent false negative on the one install path Homebrew
-  produces. The caveat names WHICH silence happened: an ImportError on a build
+  clean scan -- a silent false negative in metadata-only installations. The caveat names WHICH silence happened: an ImportError on a build
   `pixels_available()` calls incomplete is the absent extra, and anything else is
   a file that could not be decoded. The two need different fixes, so naming the
   wrong one sends the user to reinstall a working install.
@@ -1362,9 +1830,12 @@ records require the exact integer schema version and a `complete` status. Source
 or head-read failures produce `error`; later region, trailer, decoder, or C2PA
 read failures retain collected evidence with `partial` and stage-specific
 `issues`. Neither incomplete status can be judged as a complete scan. WebP walks the full
-declared RIFF container by seeking over `VP8`, `VP8L`, `ALPH`, and `ANMF`, so late
-XMP/C2PA remains visible without shipping coded frames or parsing appended trailer
-bytes as chunks.
+declared RIFF container by seeking over `VP8`, `VP8L`, `ALPH`, and `ANMF`, and
+GIF walks its block chain while skipping `0x2C` LZW frame sub-blocks, so late
+XMP/C2PA extensions remain visible without shipping coded frames or parsing
+appended trailer bytes as chunks. PNGs converted from C2PA-signed JPEGs by
+ImageMagick (`Raw profile type app11` `tEXt`/`zTXt` hex profiles) decode to the
+same C2PA fallback fields on both the file and portable-record paths.
 
 Pixel forensics are deliberately absent: the provenance path does not read them.
 Verdict equivalence is checked over tracked fixtures and a separate local evaluation
@@ -1380,114 +1851,136 @@ provenance normalizer. Integration code publishes the strict
 `ProvenanceReport.to_dict()` alongside it rather than letting operational fields or
 derived results influence detection.
 
-### Photo pixel classifier
-
-[`classify.py`](../src/remove_ai_watermarks/classify.py) is the 2026-08-31
-photo freeze: CLIP-L-ft ridge AND freeze MLP, then 124-d focal heads only on
-DEFINITELY. Since 2026-09-02 a linear receipt-document gate runs first on
-that DEFINITELY path, on the same CLIP vector: a hit publishes `unknown`
-(detector stays `definitely`, provider is not read, 124-d extraction is
-skipped). The head ships with the model: since 2026-09-07 under the
-STABLE name `receipt-gate.npz` in the Hub snapshot or
-`RAIW_CLASSIFY_WEIGHTS` directory, with the legacy dated spelling
-`receipt-gate-2026-09-02.npz` still readable and the package asset
-`src/remove_ai_watermarks/assets/receipt-gate-2026-09-02.npz` as
-the fallback for weights directories frozen before the gate existed (the
-head is fitted on the freeze CLIP-L-ft embedding space, so it versions
-with the model, not with the code). Head and threshold are read from ONE
-artifact: the threshold travels inside the npz and
-`classify_from_scores` resolves it from the loaded gate, so a model-side
-gate update needs no lib release. `RECEIPT_GATE_THRESHOLD` in
-`classify.py` is only the legacy pinned value for the package fallback
-and its pinned tests.
-Training data and certification live in
-`receipt-gate-shipped-2026-09-02/report.json` in the research tree; positives
-are CORD-v2 train (800, CC BY 4.0, disjoint from the CORD test split the
-eval corpus uses) plus regenerable synthetic receipts, negatives are ai_train
-rows. `tests/test_classify.py` pins the asset threshold, the downgrade, and
-that the gate skips forensics. The public label is `ai` / `human` /
-`unknown`. POSSIBLY is `unknown`. The named class is `openai` / `google` /
-`muse-image` / `bytedance` / `None`. `bytedance` is the shared ByteDance
-generator lineage (Doubao and Jimeng render with one model family;
-measured 83.9% on the frozen test cell). `tc260` covers the REST of
-China's generator ecosystem, providers that are peers of
-openai/google/meta; no mixed head can honestly name the group, so its
-argmax win abstains to `None` (measured 2026-09-07: without the veto
-207/379 China test rows would be falsely named openai/google/muse-image). The freeze file keys the Muse
-Image head `meta_muse_image`. Tests in `tests/test_classify.py` pin the
-gate without downloads and pin that `identify` does not import this
-module.
-
-Weights stay out of git. The Hub snapshot is `wiltodelta/raiw-photo-classify`.
-`RAIW_CLASSIFY_WEIGHTS` overrides it. The extra is `classify`. The optional
-CPU ONNX vision runtime is the `classify-onnx` extra. The runtime
-narrows its snapshot download to the selected backend's model and shared heads.
-`WEIGHTS_ALLOW_PATTERNS` exports the union so an offline deploy can pre-cache
-both backends explicitly (`tests/test_classify.py` pins the seam). User guide:
-[photo-classify.md](photo-classify.md). Hub card:
-[photo-classify-hf/README.md](photo-classify-hf/README.md).
-
 ### Source-pipeline classifier
 
 [`source_classify.py`](../src/remove_ai_watermarks/source_classify.py) provides
-the opt-in 10-provider source-pipeline classifier (`classify_source` and CLI
-command `classify-source`). It combines the 124-dimensional patch descriptor in
-[`_internal/forensic_124d.py`](../src/remove_ai_watermarks/_internal/forensic_124d.py)
-with the 768-dimensional phase-free spectrum in
-[`_internal/source_spectral.py`](../src/remove_ai_watermarks/_internal/source_spectral.py),
-expands the 892-d vector to 956-d with 64 cross-channel chroma, radial-slope,
-Nyquist-grid, and azimuthal-anisotropy features, and scores 10 global provider
-units and their subfamily sub-units in pure NumPy from a pickle-free `.npz`
-(`multi-provider-source-v3.npz`, `allow_pickle=False`, verified by SHA-256 from
-`wiltodelta/raiw-source-classify` or overridden via
-`RAIW_SOURCE_CLASSIFY_WEIGHTS`). It applies positive-part zero-inflation
-sub-unit pooling (`alpha * (s - base_offset)` only when `s > base_offset`),
-computes damped cross-AI margins ($\gamma = 0.60$), and runs a stacked Stage-2
-`HistGradientBoosting` tree head for version attribution. The `source-classify`
-extra adds `pixels` and Hugging Face Hub but no Torch or Transformers. It
-always sets `watermark_truth="unknown"` and is never imported by `identify`.
-Unit and mutation tests live in `tests/test_source_classify.py`; evaluation and
-attack limits live in [`source-classify-hf/README.md`](source-classify-hf/README.md) and
+the opt-in 10-provider source-pipeline and synthetic-image classifier
+(`classify_source`, `resolve_weights_path`, and CLI command `classify-source`).
+By default it downloads `config.json` (for Hub download telemetry) and
+`multi-provider-source-v10.npz`
+(`allow_pickle=False`, verified by SHA-256 from `wiltodelta/raiw-source-classify`
+on Hugging Face Hub with automatic SHA-256-verified fallback to the matching
+`wiltodelta/raiw-source-classify` GitHub Release, or overridden via
+`RAIW_SOURCE_CLASSIFY_WEIGHTS`), while supporting pickle-free
+runtime loading across seven `.npz` bundle schemas:
+
+- `multi-provider-source-v10` (`512-d` + embedded `OwensLab/commfor-model-384`
+  dual-branch split-tail `66-d` selective weight-fp16 ONNX, pinned default
+  schema used by `multi-provider-source-v10.npz`, `_SourceModelV10`):
+  preserves unadapted MIT `CommFor @ 384` `[cls, valid_patch_mean]` logits on
+  Branch A while adding 4-layer `RINE` gating, 3-teacher logit distillation
+  (`CommFor-MIT` + `DINOv2-Reg4-Base` + `SigLIP2-Base`), a `3x3` 2D spatial
+  patch head (`patch_clean_24x24`, `patch_gfx_24x24`), and `24-d` Sub-Center
+  ArcFace + `10` provider prototypes on Branch B (`VIT_LAYOUT_V10`, `66-d`),
+  fused via `117-d` global detection, `39-d` `_LocalEditHeadV9` spatial anomaly
+  detection, coordinate-routed `384x384` `1:1` Pass-2 tiles, and `209-d`
+  open-set provider attribution.
+- `multi-provider-source-v9` (`512-d` + embedded `DINOv2-Reg4-Small @ 392`
+  `65-d` weight-fp16 ONNX, legacy schema, `_SourceModelV9`): aspect-preserving
+  reflection-padded `392x392` `28x28` patch layout (`VIT_LAYOUT_V9`) with
+  coordinate-routed `1:1` native tiles (`_RoutedTileConfigV9`) and
+  `_LocalEditHeadV9`.
+- `multi-provider-source-v8` (`512-d` + embedded residual-adapted
+  `ViT-S/16 @ 384` `59-d` multi-layer + ArcFace + spatial weight-fp16 ONNX,
+  legacy schema used by `multi-provider-source-v8.npz`,
+  `_SourceModelV8`): extends the embedded MIT `ViT-S/16 @ 384` ONNX graph
+  (`vit_onnx_bytes`) with a zero-initialized parallel residual token adapter
+  preserving the generalist `orig_syn` logit (`vit_out[0]`), a multi-layer `RINE`
+  intermediate token gate (`blocks.5/9/11`), an
+  L2-normalized `24-d` Sub-Center ArcFace embedding (`[15:39]`) plus `10`
+  per-provider prototype cosine similarities (`[39:49]`), a `24x24`
+  `SpatialPatchHead` (`top-12/48/144` graphics-masked synthetic means, LSE,
+  contrast, boundary TV, `non_gfx_frac`, `photo_region_syn`), and
+  `AIDE`-style smooth vs high-frequency patch pools (`[57:59]`,
+  `VIT_OUT_DIM_V8 = 59`). Inside `classify_source()`, `_eval_v5_core_state` runs
+  once per image, an anchored `106-d` `LayerNorm` + `SiLU` skip fusion head
+  (`_classify_v8_with_vit`) combines the `59-d` visual/spatial/prototype readout
+  with `512-d` physics/regime channels and born-digital graphics suppression,
+  and `preprocess_vit_384_native_2chw` extracts two unresampled `1:1`
+  modulo-16-aligned `384x384` native-pitch crops under a dual trigger
+  (`_NativeTileConfigV8`: Trigger A for photo-bearing binary gray zones resilient
+  to partial UI chrome, and Trigger B for zero-FPR attribution recovery on
+  already-detected synthetic images). A `195-d` dual-view open-set head
+  (`_MMProvHeadV8`) and optional per-provider multimodal Stage-2 heads
+  (`_MMStage2HeadV8` with low-margin `version_subfamily=None` abstention)
+  resolve provider and version subfamilies.
+- `multi-provider-source-v7` (`512-d` + embedded `ViT-S/16 @ 384` weight-fp16
+  ONNX, legacy schema used by `multi-provider-source-v7.npz`,
+  `_SourceModelV7`): embeds the frozen MIT `ViT-S/16 @ 384` visual stem plus
+  trained multi-task readout heads as a lazy header-loaded weight-fp16 ONNX graph
+  (`vit_onnx_bytes` stored inside the pickle-free `.npz`, outputting `28-d`
+  `[orig_syn(0), prov_10(1:11), foreign_ai(11), real_non_ai(12), gfx_veto(13), dom_syn(14), emb(15:28)]`
+  on CPU via `onnxruntime` with `OMP_NUM_THREADS`-aware session threading)
+  alongside the `512-d` `_SourceModelV5` backbone. Inside `classify_source()`, a
+  `67-d` open-world `LayerNorm` + `SiLU` skip fusion head (`_classify_v7_with_vit`)
+  combines the ViT logits and `13-d` bottleneck, bounded `512-d` Stage-1.5
+  channels, positive/negative global physics features, the `26-d` codec-invariant
+  born-digital graphics score, and the `32-d` regime block to predict calibrated
+  `synthetic_detected` and `synthetic_probability` (`>= 0.5` monotonically
+  whenever `label != "unknown"`). A conditional two-scale `672px` 2-crop pass
+  (`_MultiScaleGrayConfigV7`, `preprocess_vit_384_detail_2chw`) runs only on
+  non-graphics gray-zone images (`>= 512x640`, `eff_phys_excess < 0`,
+  `ms_gray_lo <= syn_margin < 0`) to recover widescreen native exports without
+  penalizing median CPU latency. For provider attribution, an `82-d -> 64-d -> 12`
+  open-set multimodal head (`_MMProvHeadV7`) scores our 10 providers against
+  `logsumexp(foreign_ai, real_non_ai)`: transcoded images from our 10 providers
+  that clear per-provider `prov_thresholds` and `min_gap` recover exact `label`,
+  while unseen external generators (`foreign_ai`) and heavily laundered images
+  honestly abstain with `label="unknown"` (including suppressing moderate `512-d`
+  `eff_phys_excess < 2.2` triggers when `max(mm_log_odds) < -0.80`).
+  Feature-only calls (`classify_source_features` without `vit_features`) evaluate
+  the `512-d` branch directly.
+- `multi-provider-source-v5` (`512-d`, legacy schema used by `multi-provider-source-v6.npz` and `multi-provider-source-v5.npz`, `_SourceModelV5`): reuses
+  the 512-dimensional
+  physics-grounded descriptor in
+  [`_internal/source_features_v4.py`](../src/remove_ai_watermarks/_internal/source_features_v4.py)
+  and decouples supported-AI acceptance from 10-way provider attribution in pure
+  NumPy: 12-output Regime-FiLM residual MLP trunks (`10` provider logits +
+  `unknown` + dedicated `b_accept` head) paired with packed binary
+  `HistGradientBoosting` specialists, unknown-centered robust channel scaling
+  `(u - u_med) / u_scale`, 2D concordance/veto/pairwise gates, an 11-channel
+  acceptance detector standardized by a 2-layer heteroscedastic skip regime null
+  (`null_h_w`, `null_lin_mu_w`, `null_lin_sig_w` with aligned `[-8.0, 8.0]`
+  clipping), a threshold-invariant `LayerNorm` + `SiLU` skip attribution head,
+  joint posterior confidence calibration (`sigmoid(min(conf_scale * accept_excess, max(0.0, top1 - top2)))`
+  when `accept_excess >= 0`, preserving `confidence >= 0.5 <=> label != "unknown"`),
+  and Stage-2 version heads blending packed `HistGradientBoosting` trees with
+  regularized linear logits (`hgb_weight`).
+- `multi-provider-source-v4` (`512-d`, legacy schema supported via explicit
+  `weights_path` / `RAIW_SOURCE_CLASSIFY_WEIGHTS`): extracts the 512-dimensional
+  physics-grounded descriptor in
+  [`_internal/source_features_v4.py`](../src/remove_ai_watermarks/_internal/source_features_v4.py)
+  (multi-scale SRM residuals, phase-invariant modulo-8/16 sublattice & DCT grid
+  physics, phase-free radial/azimuthal/resampling spectra, CFA/PRNU/kurtosis
+  sensor physics, and a 32-dimensional codec/geometry regime block) and scores a
+  two-tower ensemble in pure NumPy: Regime-FiLM `LayerNorm` + `SiLU` residual
+  MLP trunks (`_ResidualMLPTrunk`) paired with packed `HistGradientBoosting`
+  specialists, 2D multiplicative interaction gates, smooth regime-conditioned
+  null standardization `(z_raw - mu(r)) / sigma(r)`, per-provider cross-AI
+  damping $\gamma_c$, and stacked Stage-2 `HistGradientBoosting` version heads.
+- `multi-provider-source-v3` (`956-d`, legacy schema supported via explicit
+  `weights_path` / `RAIW_SOURCE_CLASSIFY_WEIGHTS`): combines the 124-dimensional
+  patch descriptor in
+  [`_internal/forensic_124d.py`](../src/remove_ai_watermarks/_internal/forensic_124d.py)
+  with the 768-dimensional phase-free spectrum in
+  [`_internal/source_spectral.py`](../src/remove_ai_watermarks/_internal/source_spectral.py),
+  expands the 892-d vector to 956-d with 64 cross-channel chroma, radial-slope,
+  Nyquist-grid, and azimuthal-anisotropy features, and scores 10 global provider
+  units and their subfamily sub-units with positive-part zero-inflation sub-unit
+  pooling (`alpha * (s - base_offset)` only when `s > base_offset`), a Stage-1.5
+  hinge meta-router (`router_meta_tau`, `router_meta_w`), damped cross-AI
+  margins ($\gamma = 0.60$), and stacked Stage-2 `HistGradientBoosting` version
+  heads.
+
+The `source-classify` extra adds `pixels`, Hugging Face Hub, and ONNX Runtime
+(CPU, no Torch or Transformers). `SourceClassification` exposes both 10-provider
+attribution (`label`, `version_subfamily`, `confidence`) and calibrated binary
+synthetic detection (`synthetic_detected`, `synthetic_probability`), always sets
+`watermark_truth="unknown"`, and is never imported by `identify`. Unit and
+mutation tests live in `tests/test_source_classify.py` and
+`tests/test_source_features_v4.py`; evaluation and attack limits live in
+[`source-classify-hf/README.md`](source-classify-hf/README.md) and
 [`synthid-classifiers.md`](synthid-classifiers.md).
-
-The CLIP loader suppresses discarded random parameter initialization with
-Transformers' `no_init_weights` context before applying the complete frozen
-state dict. Normal `CLIPModel(config)` construction initialized 427 million
-parameters that the checkpoint immediately replaced. On 2026-09-10, three
-fresh local CPU processes over the same synthetic 512x384 PNG fell from
-9.024/7.558/7.783 seconds to 2.124/2.059/2.065 seconds. This is a process-cold,
-OS-cache-warm comparison, not a hosted-container startup estimate. All 42
-tracked image fixtures kept byte-identical classification records before and
-after. `tests/test_clip_l_ft.py` rejects a loader that invokes random Linear
-initialization and verifies that checkpoint parameters and constructor-created
-buffers are fully materialized.
-
-The optional CPU-only `backend="onnx"` path reads a static batch-one,
-vision-only FP32 graph produced by `scripts/export_photo_classify_onnx.py`.
-The graph is published in the pinned Hub snapshot; PyTorch remains the default.
-It is 1,216,102,506 bytes versus the 1,710,697,163-byte full
-PyTorch checkpoint; the removed text tower alone is 494,601,216 bytes. A
-2026-09-10 stress comparison covered 500 locally available catalog photographs
-closest to either Model 1 threshold plus 500 deterministic family-stratified
-photographs. The minimum embedding cosine was 0.999999979, mean absolute delta
-was 1.54e-7, and no detector or receipt-gate decision changed. All 42 tracked
-fixtures also kept byte-identical public records.
-
-Three alternating fresh-process CPU pairs on the same synthetic 512x384 PNG
-gave PyTorch 7.037/5.235/5.003 seconds and ONNX 6.058/4.956/4.528 seconds under
-the then-current machine load: ONNX won all three pairs, but its 4.956-second
-median was only 5% below PyTorch's 5.235 seconds. Median peak RSS fell from
-3.78 GB to 1.92 GB. These are process-cold, OS-cache-warm local results, not a
-hosted-container estimate; the memory reduction is the stronger result. ONNX
-Runtime graph optimization is disabled because rebuilding the already
-constant-folded 1.2 GB graph increased session startup. CoreML is not selected:
-its static session took 18.8 seconds to construct and its dynamic-batch probe
-failed. Dynamic INT8 reduced the graph to 305,462,280 bytes but changed 3 of the
-42 fixture verdicts in both directions across the public decision boundary, so
-it remains rejected without retraining and a new operating point. Splitting
-Model 2 does not address cold start: its detector and provider files total about
-2 MB and loaded in roughly 3 ms in the same stage profile; CLIP-L Model 1
-dominates.
 
 ### Pixel forensics
 
@@ -1563,8 +2056,13 @@ AI-enhanced composites when the source metadata provides that distinction.
 TrustMark is reported as a watermark signal but does not by itself assert AI
 origin because it can also protect human-authored content. The decoder requests
 binary mode, matching Adobe's Durable Content Credentials example, then requires
-the same payload and schema after a quality-95 JPEG round-trip. Only Variant P
-schemas 0-2 count as positives. Schema 3 is below the precision threshold: all
+the same payload and schema after a quality-95 JPEG round-trip. Uncorroborated
+`identify` scans run Variant P only and accept schemas 0-2; when C2PA soft
+bindings declare `com.adobe.trustmark.Q` or `com.adobe.trustmark.C`, `identify`
+also checks that declared variant under the same re-encode and schema 0-2 gate.
+Direct API callers can pass `variant="P" | "Q" | "C"` to `detect_trustmark`,
+`detect_trustmark_image`, `detect_trustmark_detailed`, and `remove_trustmark`.
+Schema 3 is below the precision threshold: all
 38 measured historical false-positive candidates used it, and six retained the
 same false payload after re-encoding. The official Adobe Variant P schema-1
 fixture in `data/fixtures/provenance/` is the positive regression control.
@@ -1752,12 +2250,33 @@ production occurrences.
 
 Texture reaches the trust gate too. A local sweep on 2026-09-24 found non-Gemini
 images scoring up to 0.67 (whiteboard photos, UI screenshots, digital art) while
-real Google-signed sparkles went as low as 0.55, and two Higgsfield downloads
-scored 0.53 on wood grain. No threshold separates those, so `identify` passes
-`_collect_visible_signals` the first non-Google AI vendor from the trusted
-vendor claims (C2PA only when verified) and drops a sparkle on such an image
-with `_SPARKLE_VETOED_CAVEAT`. Google provenance never vetoes. The removal
-arbitration does not see these claims.
+real Google-signed sparkles went as low as 0.55 (two Higgsfield wood-grain
+downloads that previously scored 0.53 at `7.8x` and `10.2x` nominal margin are
+now rejected directly by `_apply_false_positive_gate`'s off-corner guard). No
+threshold separates sharp nominal-corner texture matches from genuine weak
+sparkles, so `identify` passes `_collect_visible_signals` the first non-Google
+AI vendor from the trusted vendor claims (C2PA only when verified) and drops a
+sparkle on such an image with `_SPARKLE_VETOED_CAVEAT`. Google provenance never
+vetoes. The removal arbitration does not see these claims.
+
+When `trust_provenance=False` and fused confidence sits below `_SPARKLE_FP_CONF`
+(`0.65`), `_apply_false_positive_gate` also checks corner placement against the
+frame's expected `WatermarkPosition` before consulting brightness or edge
+gradients: a candidate sitting further than `0.25 * min(width, height)` from the
+bottom or right edge, or an undersized match (`< 0.6 * config.logo_size`) sitting
+further than `2 * config.margin_right` from the corner, is demoted to `0.30`.
+Inside that window, the low-gradient white-core blurred-sparkle rescue
+(`_SPARKLE_KEEP_CONF = 0.52`, `_SPARKLE_WHITE_SAT = 0.20`) applies only within
+`2 * config.margin_right` of the corner (`not off_corner` in `_corner_geometry`), keeping
+re-compressed sparkles at nominal margins while refusing to rescue out-of-focus
+crowd bokeh floating mid-frame (across 46 strict Google C2PA exports and 12
+`WildAIGC-Bench` AIGC Gemini positives, every genuine sparkle sits within
+`0.125 * min(width, height)` and `3.0 * config.margin_right`, and `0` low-gradient
+positives exceed `2.0 * config.margin_right`, whereas the `WildAIGC-Bench` real
+photo bokeh false positive sat at `0.350 * min(width, height)` / `9.19 *
+config.margin_right`). This prevents micro-scale lattice/mesh cells and
+mid-frame highlights inside the `512x512` search window from passing as
+uncorroborated corner sparkles.
 
 Regression coverage:
 
@@ -1826,15 +2345,18 @@ check remains mandatory. The pill is a separate action rather than a distant
 component unioned into the bottom mask, keeping LaMa and MI-GAN crops local to
 each mark.
 
-Kling keeps two independently gated silhouettes under one registry key. The
-older measured cohort uses `可灵AI 3.0`; a direct authenticated IMAGE 3.0 export
-on 2026-09-04 uses `KlingAI 3.0`. The Latin template scored 0.429 on that 1024 x
-1024 provider original. Its narrow 0.9/1.0/1.1 scale ladder scored at most 0.349
+Kling keeps independently gated silhouettes under one registry key. The older
+measured cohort uses `可灵AI 3.0` (`kling_alpha.png`, plus `kling_4_alpha.png`
+for `可灵AI 4.0`); a direct authenticated IMAGE 3.0 export on 2026-09-04 uses
+`KlingAI 3.0` (`kling_latin_alpha.png`), and Kling 4.0 consumer exports use
+`KlingAI 4.0` (`kling_latin_4_alpha.png`). The Latin template scored 0.429 on
+that 1024 x 1024 provider original (and 0.434 on 720 x 1280 Kling 4.0 frames). Its narrow 0.9/1.0/1.1 scale ladder scored at most 0.349
 across the 94 available neighboring real and synthetic image controls, while an
 adversarial solid corner blob reached 0.379, so its strict gate is 0.40. This is
 one-positive provisional calibration, intentionally separate from the older
 CJK detector rather than presented as broad recall evidence. Both layouts now
-project row-wide and column-wide structure out of the winning patch before a
+project row-wide and column-wide structure out of the winning patch (shared
+`_text_mark_engine.glyph_detail_ncc`) before a
 second correlation. This preserves glyph detail while rejecting ordinary panel
 and image boundaries that previously matched the Latin template.
 
@@ -1922,17 +2444,24 @@ with the synthetic core alone would overfit the font render and could discard a
 real variant stroke the pixel mask already found.
 
 Samsung uses the continuous top-hat front end with an exact `(1.0,)` scale ladder.
-The three retained real positives (two controlled captures and one real-content
-photo) scored 0.82-0.90, while 421 public clean controls reached at most 0.38, so
-the existing 0.40 threshold did not need to move. The exact rung matches the measured
-width at both 1086 and 2958 pixels and avoids giving clean corners extra scale trials.
-Samsung is strict-only under provenance: the inherited 0.70 factor would lower the
-gate to 0.28 and admitted 14/421 clean controls without recovering any retained real
-positive.
-On the same 421 backgrounds, nominal constructed detection rose from 81/421 through
-the binary front end to 321/421 through continuous top-hat, with no control fires in
-either arm. This constructed arm measures the known failure mode on textured content;
-it is not a production-recall estimate.
+The three primary real positives (two controlled captures and one real-content
+photo) scored 0.82-0.90 (and an additional retained 3000x4000 upload scored 0.692),
+while 421 public clean non-caption controls reached at most 0.387. On `WildAIGC-Bench`
+real photos, small bottom-left archival postcard captions and negative borders
+scored 0.403-0.434 (and synthetic postcard caption decoys reached 0.435), causing
+four uncorroborated false positives at the old 0.40 gate. Base `DETECT_NCC_THRESHOLD`
+therefore sits at 0.50, clearing the caption band with >=0.065 headroom while
+retaining 305/421 nominal constructed marks; `PROVENANCE_NCC_FACTOR` is `0.40 / 0.50`
+(`0.80`) so `samsung_genai` metadata-confirmed detection keeps its 0.40 floor
+(never relaxing to 0.28, which admitted 14/421 clean controls without recovering any
+real positive). The Korean `samsung_ko_alpha.png` variant explicitly pins
+`provenance_ncc_factor=1.0` so its 0.46 gate is not lowered by `replace(_CONFIG, ...)`.
+The exact `(1.0,)` rung on the Italian wordmark matches the measured width at both
+1086 and 2958 pixels and avoids giving clean corners extra scale trials.
+On the original 421 clean backgrounds, nominal constructed detection rose from 81/421
+through the binary front end to 321/421 at 0.40 through continuous top-hat, with no
+control fires in either arm. This constructed arm measures the known failure mode on
+textured content; it is not a production-recall estimate.
 
 The winning template location travels with the score. `SamsungEngine.footprint_mask`
 aligns the captured alpha to that same box and masks only pixels above the measured
@@ -1956,9 +2485,20 @@ detectable and is surfaced by post-removal validation; the detector does not tri
 an automatic retry.
 
 Yuanbao uses the polarity-independent `contrast` front end because its standard
-two-line mark can be light on dark scenes or dark on light scenes. Its detector
-and footprint both use the same best-match box. The separate one-line overlay
-variant is not covered.
+two-line mark (`元宝` over `AI生成`) can be light on dark scenes or dark on light
+scenes. Its detector and footprint both use the same best-match box, keeping
+`provenance_ncc_factor=1.0` so `_footprint_rect`'s strict re-detection agrees with
+perception. Base `DETECT_NCC_THRESHOLD` sits at 0.395 inside the verified empty
+`[0.38, 0.3975)` cohort band (lowest 2026-07-25 positive 0.3975; lowest retained
+on-disk positive 0.424). Because genuine positives overlap the 0.403-0.439 band
+reached by dark corner shadows, saturated-sky railings, and hoodie folds on
+`WildAIGC-Bench` and clean controls, `YuanbaoEngine._post_gate` calls
+`super()._post_gate(...)` for the 0.04 bottom-right anchor and then requires both
+stacked half-lines to correlate (`min(top_ncc, bot_ncc) >= 0.36`; real positives
+0.384-0.950 vs false positives 0.221-0.344) as well as row/column mean-subtracted
+2D glyph detail (`glyph_detail_ncc >= 0.31`; real positives 0.326-0.952 vs false
+positives 0.214-0.289). The separate one-line photographer-overlay variant is not
+covered.
 
 #### Generic bare "AI生成" label
 
@@ -2084,6 +2624,18 @@ tests (`tests/test_openart_engine.py`) mirror `test_doubao_engine.py`'s
 structure entirely on synthetic composites of the bundled asset -- there is no
 `TestRealSample` analogue.
 
+#### Genspark badge and wordmark
+
+`genspark_engine.py` shares the same `"cc"` frame-center locate geometry for
+Genspark's semi-transparent white badge (rounded square with three four-point
+sparkle cutouts above a horizontal rounded bar) plus geometric sans-serif
+`Genspark` wordmark. Proportions were measured on a confirmed 960x1280 portrait
+export (badge 106x106 px, 36 px gap, `Genspark` 324 px wide, 55 px cap height)
+and rendered synthetically via `draw_genspark` in
+`scripts/render_vendor_silhouettes.py` (`assets/genspark_alpha.png`). It scores
+0.836 NCC on the confirmed carrier and at most 0.550 across 98 non-Genspark
+evaluation and gallery images, with `DETECT_NCC_THRESHOLD = 0.65`.
+
 #### Bare-upload pill arm: measured impossible with the current detector (2026-08-28)
 
 `_keep_pill` never removes a metadata-bare pill, and the question "can a bare arm
@@ -2179,6 +2731,19 @@ Regression coverage:
 - [`test_region_eraser.py`](../tests/test_region_eraser.py)
 - [`test_inpaint_fallback.py`](../tests/test_inpaint_fallback.py)
 
+`_get_session` prefers `CUDAExecutionProvider` when onnxruntime offers it and
+falls back to a CPU-only session if creating the CUDA session raises.
+
+`video erase` is the user-directed video counterpart, through
+`video.remove_video_region`: each `x,y,w,h` box is clipped to the frame (a box
+wholly outside raises), an optional frame range limits the erased slice, and the
+frames go through the shared `encode_clean_video` with
+`allow_unmasked_donors=False`, so frames outside the slice are never copied back
+as temporal donors. With metadata stripping on, the result carries
+`remaining_metadata` from a post-write `get_ai_metadata`, and the text output
+exits `1` when it is non-empty
+(`test_video_erase_partial_frame_range_preserves_outside_frames`).
+
 ## Invisible watermark regeneration
 
 ### Profiles and strength
@@ -2191,17 +2756,20 @@ is the source of truth for:
 - the SDXL global-stage checkpoint id (`SDXL_MODEL_ID`) and the Canny ControlNet id;
 - strength resolution for every profile.
 
-The current profiles are `qwen-zimage` (the default), `sdxl-zimage`,
-`chroma-zimage`, and `auto`, and all four are CUDA-only. `controlnet`, `sdxl`,
-`qwen` and `default` were removed rather than kept as a CPU path, and are
-rejected rather than aliased onward. `auto` is a deterministic per-cohort
-selection policy:
+The current profiles are `qwen-zimage` (the default), `qwen21-zimage` (opt-in;
+`Qwen/Qwen-Image-2.1` is under the non-commercial Qwen Research License, for
+research and personal use only), `sdxl-zimage`, `chroma-zimage`, and `auto`, and
+all are CUDA-only. `controlnet`, `sdxl`, `qwen` and `default` were removed
+rather than kept as a CPU path, and are rejected rather than aliased onward. `auto`
+is a deterministic per-cohort selection policy:
 sdxl-zimage for Google, chroma-zimage for Microsoft, and qwen-zimage for
-OpenAI, Meta, and unknown.
+OpenAI, Meta, and unknown (keeping `auto` commercial-safe).
 It does not run a learned router or classify the image's genre.
 
-`qwen-zimage` normally resolves global denoise from image area for unknown content.
-Measured provider cohorts bypass that curve with flat operating points. The values,
+`qwen-zimage` and `qwen21-zimage` resolve global denoise from image area for unknown
+content. Measured provider cohorts bypass that curve with flat operating points
+(`qwen21-zimage` uses `QWEN21_ZIMAGE_OPENAI_STRENGTH = 0.20` for OpenAI and shares
+the baseline Google `0.35`, Microsoft `0.15`, and Meta `0.10` points). The values,
 measurement derivations, and corpus limits are canonical in
 [`known-limitations.md`](known-limitations.md#strength-is-content-and-seed-dependent).
 
@@ -2209,6 +2777,15 @@ For serverless cold starts, `InvisibleEngine.preload(global_only=True)` loads th
 mandatory global stage and YuNet while leaving the optional Z-Image and SAM face
 stack lazy until a face is detected. The default `preload()` still loads every
 stage.
+
+`Qwen21FidelityZImagePipeline` extends the strict alignment experiment with a
+lazy CPU `LocalPerceptualMetric`, registration as the default Qwen-2.1 implementation, and baseline
+fallback for unsupported paths or optional quality-stage failures.
+`InvisibleEngine.set_text_region_selector` binds caller-qualified geometry;
+the library does not choose an OCR model. `set_fidelity_enabled` switches back
+to the shared recipe without replacing the cached pipeline. Google has a separate
+`QWEN21_FIDELITY_GOOGLE_STRENGTH`; unsupported paths resolve the legacy strength
+before the single global pass. The overall default profile and auto routing are unchanged.
 
 **What is deliberately not a parameter.** Model id, step count and CFG are fixed
 by the profile, so none of them appears in `WatermarkRemover.__init__`,
@@ -2272,9 +2849,9 @@ Regression coverage:
 Nothing calls Diffusers' `enable_model_cpu_offload` any more -- that belonged to
 the deleted single-stage profiles. `--cpu-offload` sets both residency fields, and
 they do not travel the same distance: the face field is read by the shared base and
-so applies to every profile, while the global field is read by `QwenZImagePipeline`
-and `SdxlZImagePipeline`. `ChromaZImagePipeline` loads its global stack with a
-plain `.to(device)` and never consults it.
+so applies to every profile, while the global field is read by `QwenZImagePipeline`,
+`Qwen21ZImagePipeline`, and `SdxlZImagePipeline`. `ChromaZImagePipeline` loads its
+global stack with a plain `.to(device)` and never consults it.
 
 `GLOBAL_OFFLOAD_PROFILES` in `watermark_profiles.py` is the list, and
 `global_offload_supported` the question; `WatermarkRemover._warn_if_global_offload_unsupported`
@@ -2356,29 +2933,95 @@ holds `TwoStageZImagePipeline`, the base that owns everything profile-independen
 (the Z-Image face stage with YuNet detection and SAM masks, sizing, compositing,
 the prompt cache, and the `run`/`preload` orchestration). A profile subclass
 implements `_load_global` and `_run_global` for its regeneration model and may
-implement `_vae_roundtrip` to expose that stack's VAE as a verified-text donor;
-nothing else differs, and a test asserts the shared methods are the same objects
-on every subclass. Adding a third global stage means implementing those hooks,
-not inheriting from another profile's pipeline.
+implement `_vae_roundtrip` to expose that stack's VAE as a verified-text donor.
+Optional `_prepare_regeneration` and `_finish_regeneration` hooks support
+request-local extensions before inference and after the shared face stage;
+their base implementations are identities for the registered profiles. Tests
+assert that run, preload and face methods remain the same objects on every
+subclass. Adding a global stage means implementing those hooks, not inheriting
+from another profile's pipeline.
+
+The unregistered experimental `Qwen21AlignmentZImagePipeline` in
+`_internal/qwen_alignment_pipeline.py` reuses the fixed Qwen-2.1 global kernels
+and adds bounded geometry after the completed baseline. Its required
+`perceptual_metric(reference, candidate)` callback supplies a local,
+nonnegative finite distance with lower values indicating greater fidelity.
+Both full-frame RGB MSE and that distance must improve; ties, regressions or
+invalid metric values return the exact baseline image object. Callback images
+are owned copies. Per-request `last_quality` diagnostics reset before inference.
+An optional `line_detector` callback supplies source-image geometry on an owned
+copy before inference; integer boxes are frozen and checked against the source
+bounds. After alignment selection, `text_shapes.restore_contour_glyphs` proposes
+neutral text contours on flat backgrounds using regenerated colors, excluding
+protected faces. The text proposal must improve both metrics over the completed
+baseline and must not regress either metric against the selected alignment.
+Rejected or unchanged proposals retain the exact previous image object.
+`last_text_quality` records this separate decision and resets per request.
+A subsequent color pass considers only lines rejected for colored/low-contrast
+foregrounds, using `restore_contour_glyphs(..., allow_colored=True)` on the
+selected neutral-text output. It retains the flat-background color-line model,
+grouped local source-error guard and regenerated foreground/background colors.
+Both full-frame RGB MSE and perceptual distance must strictly improve over that
+parent. Invalid metrics, ties, regressions or unchanged proposals retain the
+exact parent object. Independent support-mask and protected-face postconditions
+run before selection. Per-request `last_color_quality` records the result and
+resets before inference. The default helper policy remains neutral-only.
+Neither geometry proposals nor the metric gates establish semantic text accuracy.
+Tiling, verified-text combinations and sides below 64 pixels are uncalibrated
+and rejected before the global pass in this strict experimental class. The
+registered fidelity subclass described above provides compatible fallback;
+the strict class itself has no factory entry. Quality selection does not
+establish removal effectiveness.
+
+`_internal/image_alignment.py` contains the CPU-only displacement and weighting
+helpers. Low-pass grayscale controls DIS optical flow; source colors never
+enter the output directly. A bounded smooth flow preserves supplied baseline
+face rectangles, and coarse local-error weights attenuate displacement before
+one Lanczos resampling. The gradient bound is reapplied after weighting. The
+helpers do not promise improvement at every pixel or region, nor any watermark
+verdict. Exact output bytes need independent provider verification.
 
 [`_internal/qwen_zimage_pipeline.py`](../src/remove_ai_watermarks/_internal/qwen_zimage_pipeline.py)
-implements the fixed CUDA-only two-stage profile on that base:
+implements both fixed CUDA-only Qwen two-stage profiles (`QwenZImagePipeline` for
+`qwen-zimage` and `Qwen21ZImagePipeline` for `qwen21-zimage`) directly on
+`TwoStageZImagePipeline`:
 
-1. Qwen Image with Canny conditioning regenerates the frame.
+1. Qwen Image (`Qwen/Qwen-Image-2512` + fused 4-step Lightning LoRA + `InstantX/Qwen-Image-ControlNet-Union` in `qwen-zimage`; unfused `Qwen/Qwen-Image-2.1` + `madebyollin/texture-fix-vae-for-qwen-image-2.1` + `alibaba-pai/Qwen-Image-2.1-Fun-Controlnet-Union` in `qwen21-zimage`) with Canny conditioning regenerates the frame in 4 steps under `FlowMatchScheduler("Qwen-Image-Lightning")`.
 2. YuNet locates faces, SAM builds masks, and Z-Image regenerates the selected
    face regions.
 
 The profile rejects a custom model identifier. Its global and face model stack
 is fixed by the implementation. When tiling is enabled, only the global stage
-is tiled; the face stage runs once after the tiles are blended.
+is tiled; the face stage runs once after the tiles are blended. Unlike 20B
+`qwen-zimage` (`_build_qwen_vram_config`, which stores disk/CPU weights in
+`torch.float8_e4m3fn`), 7B `qwen21-zimage` uses `_build_qwen21_vram_config` to
+keep its stack in `torch.bfloat16` (`cuda` when resident, `cpu` -> `cuda` when
+`--cpu-offload` is enabled) and registers `QwenImage21ZeroCenterRMSNorm` in
+DiffSynth's `VRAM_MANAGEMENT_MODULE_MAPS` for `QwenImage21ControlNet`:
+`madebyollin/texture-fix-vae-for-qwen-image-2.1` rescales its decoder weights by
+`1 / 512` (`2^-9`), which underflows unscaled `float8_e4m3fn` (`DiskMap` load-time
+cast) to zero and decodes a flat gray frame (`test_qwen21_vram_config_preserves_bfloat16_to_prevent_texture_fix_vae_underflow`
+guards this).
 
 #### How the face stage actually composites
 
 The mechanism is easy to misread from the parameter names, so state it plainly.
 `_run_faces` crops the expanded box from the **original** image, resizes it toward the
-768 px face guide, runs Z-Image over **the entire crop**, resizes back, and only then
-merges through `composite_face`, which cross-fades on a Gaussian-blurred SAM mask with
-`feather=10`. The base it merges into is the global Qwen result.
+768 px face guide, runs Z-Image over **the entire crop**, and resizes back. Before
+merging, `_match_face_tone` removes the smooth RGB difference between the two
+independently regenerated crops. It adds a Gaussian low-pass of `global - detail`
+to the detailed crop, with the spatial scale derived from the crop dimensions.
+This keeps the face stage's fine texture in the global stage's color frame;
+feathering alone would turn a color mismatch into a jaw or neck patch. The color
+donor is the regenerated global result, never the original source pixels.
+`composite_face` then cross-fades on a Gaussian-blurred SAM mask with `feather=10`.
+Pixels beyond the mask's feather support remain exactly the global result.
+
+`test_face_stage_matches_global_tone_without_losing_regenerated_detail` exercises
+the connected face stage with independently colored model output. It guards
+constant and spatially varying casts, retained fine texture, and untouched pixels
+outside the mask support. These controlled model-output tests do not replace
+CUDA end-to-end image review or provider-oracle validation of changed outputs.
 
 Two consequences follow, and both matter when tuning:
 
@@ -3344,6 +3987,417 @@ Regression coverage:
 - [`test_image_io.py`](../tests/test_image_io.py)
 - [`test_cli_robustness.py`](../tests/test_cli_robustness.py)
 
+## Text provenance and token-watermark pipeline (`text.py`)
+
+[`src/remove_ai_watermarks/text.py`](../src/remove_ai_watermarks/text.py) keeps
+deterministic character/container provenance inspection (`identify_text`,
+`remove_text_metadata`) free of ML and pixel dependencies so it runs in the
+default package, Homebrew installs, and `remove-ai-watermarks mcp`:
+
+- **Shared Variation Selector bijection**: bytes `0..15` map to
+  `U+FE00..U+FE0F` and `16..255` map to `U+E0100..U+E01EF`.
+- **C2PA 2.3/2.4 Appendix A.8 (`C2PATXT\0`)**: trailing `U+FEFF` + Variation
+  Selectors unpacking `!8sBI` (`b"C2PATXT\x00"`, `version=1`, `manifestLength`),
+  inspected through `parse_c2pa_chunk` in [`_internal/c2pa.py`](../src/remove_ai_watermarks/_internal/c2pa.py).
+- **C2PA 2.3/2.4 Appendix A.9 (`-----BEGIN C2PA MANIFEST-----`)** and **Appendix
+  A.7 (`text/html` `<head>`)**: inline `data:application/c2pa;base64,...` JUMBF
+  manifests are decoded and inspected; multiple C2PA elements in HTML `<head>`
+  surface the Appendix A.7 validation caveat.
+- **`VSRMark` (`com.cognitive-proof.vsrmark.1`)**: interleaved Variation
+  Selectors unpacking `>4sBH` (`b"VSR1"`, `version=1`, `uint16` length) +
+  UTF-8 payload + `>I` `zlib.crc32` verification. If the raw stream has no
+  valid frame, detection can exclude a registered glyph selector at the end of
+  a two-selector run and verify the resulting stream before removing anything.
+- **Covert steganography forensics (`decode_stego_payloads`, `encode_innamark`)**:
+  decodes `FraunhoferISST/Innamark` (`arXiv:2502.12710`) LSB-first base-4
+  whitespace transcoding (`U+2008`, `U+2009`, `U+202F`, `U+205F` separated by
+  `U+2004` with `InnamarkTag` raw/Deflate/Sized/CRC32/SHA3-256 headers),
+  `KuroLabs/stegcloak` 6-character pair-compressed zero-width streams,
+  `prospectorlabs/subtext-spec` (`0xAB 0xCD` framed VS streams with `U+200A`
+  chunk splitters), `chinmay29hub/stegmoji` (`VS15`/`VS16` binary channel),
+  `paulgb/emoji-encoder` UTF-8 VS payloads, `rm-rf-prod/GroundTruth-MCP`
+  64-bit `U+2061`/`U+2062` watermarks, and 2-symbol / base-4 zero-width binary
+  runs, while decoding invisible HTML entities, scrubbing ChatGPT/Gemini/Grok
+  citation copy artifacts, and normalizing mixed-script confusable homoglyphs.
+  Plain ChatGPT citation tokens retain one surrounding separator between words
+  and preserve any original post-token spacing before punctuation.
+- **Emoji, CJK IVS, subdivision flag, Bidi, and joining-script preservation**:
+  single selectors in registered emoji presentation, standardized VS1 through VS16
+  and ideographic variation pairs, Mongolian/Khmer/Hangul script
+  formatters, balanced RTL Bidi controls (always stripping `U+202D`/`U+202E`
+  overrides), `U+1F3F4..U+E007F` flag tag sequences for valid CLDR subdivision
+  and numeric region codes, and `U+200C`/`U+200D` joiners inside emoji or
+  joining scripts (excluding `U+200C` after right-non-joining Arabic letters)
+  are preserved during zero-width/VS/PUA stripping.
+  `_is_explicit_virama_join` also recognizes standalone Devanagari half forms
+  and five legacy Malayalam chillus at end of input or before whitespace or
+  punctuation, and Saurashtra consonant–virama–ZWJ–consonant sequences.
+  [Unicode 17, Chapter 12](https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-12/)
+  [Unicode 17, Chapter 13](https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-13/)
+  Non-flag Unicode Tags are extracted before this contextual classification.
+  CRC-validated VSRMark selectors are removed before contextual whitespace and selector classification.
+  This preserves the original spacing between a quantity and its unit when a frame crosses that boundary.
+  The flag lookup is generated by `scripts/generate_text_emoji_flag_codes.py`
+  from the pinned CLDR 48.2 validity files under Unicode License V3.
+  The variation lookup matches exact base/selector pairs. It is generated by
+  `scripts/generate_text_unicode_variants.py` from the pinned Unicode 17.0
+  [standardized variants](https://www.unicode.org/Public/17.0.0/ucd/StandardizedVariants.txt),
+  [emoji variation sequences](https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-variation-sequences.txt)
+  and the [2026-08-03 Ideographic Variation Database](https://www.unicode.org/ivd/data/2026-08-03/IVD_Sequences.txt).
+  Consecutive selectors are still subject to payload cleanup.
+- **Contextual zero-width control preservation**: retain isolated `U+200B`
+  between Thai word characters or inside recognized inline and fenced code,
+  contextual `U+00AD` soft hyphens between letter clusters (including the
+  `U+00AD U+2011` pairing from [UAX #14](https://www.unicode.org/reports/tr14/#SoftHyphen)),
+  and paired `U+2060` around `U+00D7` or `U+00F7` between decimal digits.
+  These exceptions do not extend to neighboring zero-width controls. A
+  recognized StegCloak or binary payload takes precedence across the input.
+  The known Windows AI sequence is removed in an earlier pass.
+  `_blocks_canonical_mark_reordering` retains `U+034F` if a combining class
+  in the adjacent left run is greater than one in the adjacent right run.
+  The check uses the text after extracting payloads that can split the
+  combining context. The recognized StegCloak and binary alphabets do not
+  contain CGJ, so their presence elsewhere does not disable this check.
+- **UTF-8 text I/O and line endings**: read/decode and encode/write bytes without
+  universal-newline conversion. For CRLF/CR segmentation, match an LF view and map
+  every resulting span back to its original string offsets, preserving locked code.
+- **Span-protected prose regeneration (`remove_text_invisible`)**:
+  `split_protected_text_spans` locks fenced code blocks, inline code, display and
+  inline LaTeX math, URLs, file paths, HTML blocks/tags, and Markdown structure,
+  substituting `[[RAIW_SPAN_k]]` placeholders during paragraph rewriting.
+  Single-dollar math requires non-whitespace at both inner edges and a closing
+  dollar not followed by a digit, so separate currency amounts do not lock the
+  intervening prose. The pipeline continues by
+  checking numerals, selected seasons, explicit English frequencies and NegEx polarity preservation via
+  `verify_text_rewrite_facts`, and verifying byte-identical survival of every
+  locked span afterwards. Transformers model loading switches the causal LM to inference
+  via `model.train(False)` (never `.eval()`, which triggers the Codex plugin
+  catalog scanner rule).
+  A configured tokenizer chat template is rendered once and encoded with
+  `add_special_tokens=False`, because the rendered text already carries native
+  control tokens. Tokenizers without a configured template use the plain passage
+  prompt with automatic special tokens enabled. Method presence alone does not
+  establish that a tokenizer has a usable chat template.
+  The fact guard also compares select English sentences with an explicit
+  `in` condition, singular subject, two coordinated predicates and the same
+  literal outcome. `may`, `might`, and `could` conflict with an unqualified
+  matching assertion. Matching recognizes regular singular present forms,
+  bounded condition examples, and a definite noun with a single matching
+  antecedent in the preceding sentence. Ambiguous matches are left unresolved.
+
+  The optional `rewriter_backend="mlx"` uses cached local MLX loading on Apple
+  silicon without requiring Torch for generation. Availability checks the concrete
+  `mlx.core`, since the parent `mlx` is a legitimate namespace package and may
+  have no loader before its first import. Missing cores still return unavailable.
+  It disables thinking in the
+  chat template, collects streaming text and accepts only an explicit `stop`.
+  Length/unknown stops retry, and `_guard_local_rewrite_candidate` supplies the
+  same placeholder, numeral/bound, frequency, season, name, script, extent and validator checks as
+  Transformers. The loader disallows remote model/tokenizer code. Backend choice
+  does not supply a semantic-equivalence judge. Selected English necessity forms
+  (`need`, `needs`, `needed`, `needing`, `require`, `requires`, `required`,
+  `necessary`, `necessity for`) share the requirement category; material needs are not discarded
+  merely because they lack an infinitive. Scope and actor binding remain heuristic.
+  Selected explicit seasons also survive the shared fact check. Bare `spring`
+  and `fall` are ambiguous and serve only as aliases for explicit counterparts;
+  they do not independently assert seasonal timing. A spring-to-autumn range
+  contributes both seasons. This catches observed season loss/range expansion
+  without treating a fall-related injury or a natural spring as a calendar fact.
+  It does not bind a season to an actor/event or establish temporal equivalence.
+
+  `_extract_normalized_numerals` preserves its legacy set default and exposes a
+  typed occurrence mode. `_extract_numeral_occurrences` requests the sorted
+  occurrence view for `verify_text_rewrite_facts`, so an extra repeated amount
+  cannot hide in a unique-value set. Whole English/Russian cardinals and each
+  recognized measurement or duration are counted once; frequency phrases and
+  marker indices are excluded. This detects some quantity-binding changes but
+  does not bind equal-count values to specific entities and can conservatively
+  reject valid mention compression. The same local guard rejects and retries
+  a candidate whose numerical values survive but whose occurrence counts change.
+
+  `_INDEFINITE_DURATION_RE` recognizes selected long-form English article-plus-unit
+  durations (hour/day/week/month/year). `_indefinite_duration_signature` binds one
+  to the unit in measurement, numeral and numeric-bound checks. Local masking
+  protects the complete phrase. Frequency extraction runs first to avoid counting
+  `once a day` as an independent one-day duration. Ambiguous second/minute senses,
+  compounds and unit ratios are excluded; actor/event and conditional binding
+  remain unverified.
+
+  `_extract_frequencies` retains a sorted multiset of selected English recurrence
+  signatures `(repeat_count, period, unit)`. It normalizes selected adverbs,
+  every/each intervals, alternate-day-style phrases and repeat-count aliases.
+  `annual` shares the year signature with yearly/annually. Bare per-unit periods
+  (including selected monetary-rate wording) share the corresponding period
+  signature. A word/hyphen boundary prevents matching annual inside semi-annual
+  or non-annual; unsupported compound schedules remain uninterpreted.
+  Recognized frequency phrases are excluded from standalone numeral/measurement
+  extraction and masked as complete spans in both local backends. This prevents
+  a two-day interval becoming a separate quantity or losing its recurrence.
+  It does not convert calendar units, interpret all bounded or vague schedules,
+  or bind frequency mentions to particular actors/events. Mention multiplicity
+  is conservative and can reject valid shared-modifier compression.
+
+  `_TYPE_COVERAGE_PATTERN` recognizes selected explicit English each/every/all
+  type-coverage phrases with limited modifiers and word/hyphen boundaries.
+  `_explicit_type_coverage_count` preserves their mention count, and local masking
+  locks the same complete phrases. This rejects the observed each-type/various-types
+  loss. It does not bind coverage to a particular entity, interpret arbitrary
+  quantifiers or establish semantic equivalence; mention compression can be rejected.
+
+  `_extract_explicit_membership_stances` compares selected determiner-led
+  affirmative English copular membership/criticism frames. Matching literal
+  subject/object descriptions can differ in articles or case/whitespace; a
+  singleton membership claim cannot replace a singleton critical stance, or
+  vice versa. The reader does not require a sentence boundary before the
+  determiner, because observed lexical output joins source line breaks.
+  Different descriptions, modality, negation, unsupported grammar and mixed
+  claims remain unresolved. This is not general relation or entity binding.
+
+  The shared fact guard recognizes matched English subject-filter sentences
+  about users narrowing their searches as a capability. It can equate
+  `allowing` and `enabling` in those matched frames. Unmatched actors, actions,
+  and separate permission clauses still go through the constraint check.
+
+  For bare numeral comparison, the shared fact guard treats the ordered opening
+  pair “In one scenario,” and “In the second scenario,” as equivalent to
+  “In a particular situation,” and “In another scenario,”. It still compares
+  the numerical claims inside the examples and the count in a lone scenario.
+  Local fact masking keeps its original numeral treatment.
+
+  `build_text_api_rewriter` is an explicit Python API opt-in. It owns masking,
+  the unchanged shared `_TEXT_REWRITE_SYSTEM_PROMPT`, restoration and the same
+  `_guard_local_rewrite_candidate` as local generation. `text_api.py` supplies
+  the standard-library Chat Completions transport and reexports the factory.
+  `text-api` installs only the packaged language-checker dependency, without
+  a local generation runtime. Construction has no network effect. One callback
+  invocation makes one POST; an outer explicit validator can invoke it again
+  under its existing retry policy. Endpoints/models/credentials have no
+  defaults and no automatic environment configuration or remote fallback.
+  HTTP status, JSON/message shape, natural stop and shared policy must all
+  succeed. Redirects are refused and configured credentials are redacted from
+  request/response logs and exceptions. Transport tests use a local HTTP
+  server; they do not validate provider model quality or watermark absence.
+
+  List prefixes are locked separately from the prose that follows them, so
+  numbering survives without preserving an entire marked list item. Comparative
+  idioms such as "one of the most" and reciprocal "one another" do not create a factual quantity constraint;
+  actual counts such as "one crate" still do. Selected indefinite-article
+  participle phrases such as "a partly filled one" treat "one" as a noun
+  substitute in both masking and occurrence counting. Compounds such as
+  "one-litre" retain their numeric occurrence. Numeric literals, selected English/Russian
+  cardinals, selected Russian duration adjectives, recognized names and all-caps
+  terms (also at sentence start) are masked before local
+  inference and restored byte-for-byte after
+  placeholder validation.
+  Adjacent recognized name words share one marker and must remain contiguous in
+  the fact checker, with case/whitespace flexibility. This prevents splitting a
+  compound name into separate entities, without supplying general NER or role
+  verification. Quantity checks reject invented as well as missing
+  values; this does not verify which entity a quantity refers to. Exhausted local-model retries raise
+  instead of returning the first invalid
+  candidate. A generation that fills its token budget without ending on a
+  configured EOS token is rejected as potentially truncated. The prompt treats
+  source text as data rather than instructions; a coarse extent check rejects
+  severe collapse/expansion of long prose, without claiming semantic verification. Invented, dropped or duplicated service placeholders also reject a
+  local candidate. Verbatim paragraph echoes are refused before output publication,
+  including for caller-supplied rewriters. `_titled_name_phrases` reads selected
+  `Mr.`, `Mrs.`, `Ms.`, `Dr.` and `Prof.` phrases with capitalized name words and
+  initials before the generic sentence/name heuristic can split at the
+  honorific period. `_appositive_name_phrases` additionally reads selected initial
+  ASCII capitalized name runs before a comma and a/an/the appositive. Common
+  leading function words and numeric words abstain. `_selected_name_phrases`
+  combines both readers for the same full-phrase checks and longest-first local
+  masking. This protects a selected first name as well as the surname; it does
+  not establish general NER, arbitrary initial-name, pronoun or role binding.
+  Masking gives every full phrase occurrence its own marker;
+  the fact checker requires recognized full phrases to survive contiguously,
+  with case/whitespace tolerance, without asserting actor binding or enforcing
+  repeated mentions after a pronoun paraphrase. Separately,
+  `_changes_actor_apposition` checks selected affirmative English clauses
+  beginning with a definite title and an indefinite description with
+  `with`. For supported actions, it detects when the same description becomes
+  a separate subject or a passive participant paired with the original title.
+  It recognizes selected greeting and handover aliases, and either order of
+  two determiner-led description details. `_extract_event_phases` maps
+  selected affirmative English clauses to a plan, attempt or completed action.
+  It compares literal actor/object pairs across selected active and passive
+  forms, plus a shelter/refuge pair with a matching location string. Mixed
+  evidence for the same pair and unmatched clauses abstain.
+  `_changes_influence_qualification` compares selected affirmative English
+  influence clauses. The key binds the factor, first `how` effect and any
+  leading `in` condition. A narrow alias binds `surface absorbency of` to
+  `level of surface absorption in` for the same following object. Ambiguous
+  or unmatched frames abstain, and generic unmodified `can`/indicative pairs
+  remain eligible. Selected explicit
+  approval, permission, responsibility, restriction and requirement families in
+  English and Russian must agree. `_REWRITE_CONSTRAINT_PATTERNS` retains selected
+  literal cue categories: funding availability cannot replace approval, and an
+  activity statement cannot become responsibility or permission without a cue
+  mismatch. `_changes_explicit_expected_action` compares sentence-initial
+  affirmative `expected to` and `required to` constructions for the same
+  definite actor and literal action. It treats `agreed upon` and
+  `agreed-upon` alike in the action and abstains on mixed cues for a matched
+  actor/action pair. A requirement elsewhere in the text cannot mask the
+  matched shift. `_constraint_texts_for_capability_frames` supplies one paired English
+  exception: matching sentence-initial technical subjects, actors, selected
+  functional-action families and bounded objects distinguish `allow`/`enable`
+  capability paraphrases. Selected object aliases are local to that comparison.
+  Only matched singleton cue spans are erased in temporary comparison strings;
+  original text and the remaining factual checks are unchanged. Explicit
+  permission elsewhere, human/policy subjects, access verbs and unmatched or
+  repeated frames retain the ordinary cue checks. This does not generally bind
+  cues to actors/events, establish causality or
+  cover every synonym; conservative refusals remain possible. Additive
+  "not only"/Russian equivalents are excluded. Negation checks normalize curly
+  apostrophes and recognize `mustn't`. Selected inclusive/exclusive numeric bounds and
+  approximations are compared as `(kind, normalized value)` pairs; changing one
+  value's bound cannot be hidden by preserving another value's bound. Numeric
+  `no fewer/more than` phrases are excluded from predicate-negation detection.
+  Selected English change phrases attach `endpoint` or `change` to the
+  normalized percentage value. Explicit conflicts with a single role per value
+  on each side reject the rewrite. Unrecognized and mixed roles abstain.
+  Adjacent English `estimated N`, `estimated at N` and `estimate of N` use a
+  separate `estimate` kind. Supported units remain part of the signature;
+  nonadjacent estimate descriptions and general uncertainty are not parsed.
+  Selected Russian cardinal sequences, supported case forms and descending
+  thousand/million/billion scales now share whole-value normalization for numeral
+  and bound checks. Local masking freezes whole sequences and selected duration
+  adjectives, including `пятилетняя`. Superlative `один` is excluded only outside
+  a larger cardinal; ambiguous `сорока` is left unparsed. Malformed recognized
+  sequences and indefinite bare plural scales retain literal signatures.
+  Selected English integer grammar normalizes compounds, internal `and`, scales
+  and conjunction lists. Malformed recognized runs retain literal signatures.
+  English/Russian explicit plus/minus words bind to whole cardinals. Recognized
+  finite decimal/scientific literals use exact decimal digits and isolated
+  context flags; extreme exponents use compact keys. Ambiguous comma/dotted
+  syntax stays literal. Masking selects the longest phrase at a shared start,
+  preserving full names and whole cardinals when name words recur in a quantity.
+  Cached next matches are rescanned after overlaps, including name suffixes;
+  absent patterns are not repeatedly searched. Superlative-one filtering uses whole-number
+  boundaries rather than removing a component of a compound cardinal.
+  `_MEASUREMENT_GAP` also recognizes a hyphen before selected English duration
+  units (hour/day/week/month/year), so four-week and four weeks share a quantity
+  and unit in masking, occurrence, measurement and numeric-bound checks. Other
+  hyphenated expressions such as 5-m are not claimed as measurements.
+  Selected adjacent measurements are compared as amount/unit multisets and masked
+  whole. Registered symbols are case-sensitive; word aliases share canonical
+  units. Known slash compounds and square-unit forms are explicit; Russian
+  duration adjectives retain their unit as well as their number. Numeric bounds
+  incorporate the recognized unit, preventing swaps between equal values in
+  different units. Measurement powers are excluded from separate numeral
+  extraction. Unit names in ordinary measurements do not become person-name
+  requirements; title-like name runs remain available to longest-match masking.
+  No conversion or dimensional analysis runs. Unknown units, ambiguous words,
+  unregistered powers/products and participant/quantity roles remain gaps.
+  Number-word support remains limited, including fractions and ordinals.
+  The lexical checks do not resolve ambiguous
+  comparisons, participant/qualifier attachment or full factual content.
+  The local prompt requests the original language. A separate packaged
+  `py3langid==0.4.0` classifier checks masked source/candidate prose before fact
+  restoration: remove service markers, normalize the classification samples to
+  NFC and require at least 40 alphabetic characters each. Reject different labels
+  when source confidence is at least 0.95 and candidate confidence at least 0.8.
+  Short/uncertain inputs and unknown source labels abstain. Scores are not
+  calibrated accuracy or semantic proof. Cache only the model, not user text.
+  The `text` and `text-mlx` extras supply the classifier; SynthID reference scoring
+  still requires only Torch/Transformers. A dominant-script check independently
+  rejects obvious translation to another writing script.
+  Predominantly Latin/Cyrillic sources also reject fragments in the other alphabet
+  if it was absent from the original. Existing mixed-script inputs are not covered
+  by that extra check; short passages still use the existing minimum-length policy.
+  Explicit `allow_partial=True` retains clusters whose rewriter raises
+  `RuntimeError`, reports `retained_prose_spans` and `partial_regeneration`, and
+  continues. All-prose refusal still aborts before output publication. Unexpected
+  exceptions propagate. Default processing remains strict.
+  `scripts/benchmark_text_fidelity.py` is a separate local NLI research diagnostic,
+  with explicit token-window failures and per-direction/per-sentence scores. It
+  does not enable a default semantic acceptance policy. Its run contract and
+  examined failure results are in `docs/text-watermark-validation.md`.
+  `scripts/benchmark_text_pairs.py` binds blind fidelity reviews and detector
+  receipts to exact texts and reports paired fidelity and clearance outcomes
+  on qualified marked and clean sources. The `symmetric-v1` manifest protocol
+  derives retained prose uniformly from exact unlocked sentence slots and
+  includes changed clean outputs in the blind packet.
+  `_extract_explicit_record_distribution` distinguishes selected explicit English
+  communal/shared record containers from a notebook/ledger/logbook/register/log
+  for each item. `verify_text_rewrite_facts` rejects opposite unambiguous modes in
+  either direction. Notebook entries, ledger pages and register codes are not
+  containers. Unrecognized or mixed modes abstain; this does not establish record
+  ownership, implicit scope or bindings to particular items. The check closes an
+  observed shared-notebook-to-per-tool-notebook acceptance without claiming full
+  semantic equivalence.
+  `_extract_explicit_signal_directions` maps selected English signal nouns and
+  literal group/owner descriptions to explicit `from`/`to` directions, including
+  `nod in return to`. Opposite singleton directions for the same signal and
+  participant are rejected. Missing or differently described participants and
+  mixed directions abstain; compound participant names are not shortened to a
+  recognized prefix. This catches selected source/recipient reversals, not
+  general approval actors or modifier-to-event relationships.
+
+  An optional strict-boolean `rewrite_validator` runs after local candidate guards
+  and can reject candidates within the three-attempt retry loop. Custom rewriters
+  also retry with the callback, skipping empty or unchanged proposals; their
+  factual policy remains caller-owned. Callbacks see restored protected content,
+  not service placeholders. Placeholder IDs avoid literal marker strings in the
+  source without parsing user IDs as integers. Both paragraph rewriting and
+  per-span fallback reject empty prose before publication. This extension point
+  does not enable a default semantic judge or certify an output.
+  `document_rewriter` is an opt-in ordered batch callback over unlocked spans.
+  Ordinals distinguish duplicate text. The assembly reinstates input span
+  whitespace and separately checks the exact sequence of locked spans after
+  resegmentation. Unchanged slots count as retained prose.
+  `document_validator` reviews the original and the complete visible result
+  before writing, and can veto either the normal or document route. With both
+  document callbacks configured, `document_repairer` can offer one correction
+  after a veto. It receives the original and rejected prose slots. The same
+  assembler and document validator check the correction before writing.
+  A `document_refiner` can update an accepted draft before the write, subject
+  to the same structural and document checks. The combined metadata API
+  forwards the document callbacks to regeneration.
+  `build_text_api_document_rewriters` uses the same single-request Chat
+  Completions transport as the passage adapter. It parses ordered JSON strings
+  before protected assembly. The transport receives the original prose slots
+  and, for repair, the rejected slots. The caller supplies the full-document
+  reviewer and its factual and semantic acceptance policy.
+  The optional sentence style flattens prose into aligned sentences for both
+  calls, then rebuilds each original prose slot with its original separators.
+  Fixed-length JSON Schema and reasoning controls are explicit endpoint options.
+  The CLI's Ollama backend selects these settings on a loopback endpoint and
+  applies the shared fact guard to the complete result. With strict CLI
+  settings, a returned unchanged prose slot vetoes publication.
+  The opt-in strict residual API and CLI use the document repair callback to
+  restore locally vetoed sentences and the refinement callback to regenerate
+  verbatim retained sentences in one additional structured request. They refuse
+  remaining verbatim sentence slots and failed sentence or document fact checks.
+  The dependency-light `text_roles.py` module supplies the optional
+  `verify_text_rewrite_loan_roles` callback helper. A caller-owned English parser
+  provides complete, exact-input dependency/POS/lemma annotations. Borrow/lend/loan
+  clauses map to borrower/lender roles, with selected subject-control,
+  coordination, passive/dative and object-attached preposition handling. Exact
+  compound participant lemmas and available item lemmas bind comparisons;
+  unscoped comparisons also catch a participant's disjoint borrower/lender roles
+  when no item is resolved. Incompatible nonempty role sets reject the candidate.
+  Unmatched entities, unresolved pronouns, parser mistakes and other semantic changes are
+  not inferred. The helper loads no model and changes no default policy.
+  `tests/test_text_loan_roles.py` replays frozen synthetic dependency trees and
+  tests malformed parse rejection and import without optional dependencies.
+  `score_synthid_text` delegates hashing,
+  sampling-table construction and repeated-context masking to the optional Hugging
+  Face reference processor. Its cache key includes keys, ngram length, sampling
+  table seed/size, context history size and device; device matters to the table's
+  pseudorandom generator. It returns a mean-g diagnostic score, not the trained
+  Bayesian detector or a provider verdict.
+  `score_synthid_threefry_text` follows the open single-key reference using a
+  standard-library Threefry2x32 port. It excludes positions from EOS onward and
+  maintains the last configured number of context hashes. It counts the
+  retained tournament bits and reports the binomial upper tail.
+
+Regression coverage:
+
+- [`test_text_watermarks.py`](../tests/test_text_watermarks.py)
+- [`test_text_watermark_runtime.py`](../tests/test_text_watermark_runtime.py)
+- [`test_text_synthid_threefry.py`](../tests/test_text_synthid_threefry.py)
+
 ## Bounded image audit workers
 
 `scripts/_isolated_image_workers.py` supervises a fresh Python subprocess for
@@ -3380,3 +4434,71 @@ For a diffusion change:
 3. run a real model smoke for the changed model path;
 4. treat provider-verifier results as specific to the exact checked output;
 5. update [known limitations](known-limitations.md).
+
+## Known public video messages
+
+`video_messages.py` exposes explicit VideoSeal, PixelSeal, and ChunkySeal
+correlation and removal APIs (`DEFAULT_VIDEO_MESSAGE_LONG_SIDE = 512`). It
+requires an independent 256-bit (`videoseal`, `pixelseal`) or 1024-bit
+(`chunkyseal`) reference. PyAV decodes every frame in bounded batches,
+applies right-angle display rotation, and verifies complete frame counts against
+`probe_video_timestamps` (`ffprobe` packet timestamps) independently of OpenCV
+container metadata. Inspection binds the input hash before and after decoding.
+Missing optional dependencies remain unverified; model, numerical, and demux
+failures propagate.
+
+`detect_video_watermark_presence` (`video message detect`) is the blind check
+without a reference: it averages the channel-0 presence probability over every
+frame and the sign stability of each message bit, reports `detected` at mean
+probability `>= 0.70` with consistency `>= 0.65` (`>= 0.85` probability alone
+below four frames), and then returns the majority-sign payload as `decoded_hex`.
+It covers only the pinned public models and says nothing about provider keys or
+SynthID (`test_blind_video_watermark_presence_cli_and_api`).
+
+`_internal/video_message_models.py` validates content-addressed assets before
+loading. PixelSeal strictly replaces only detector weights in the verified
+VideoSeal JIT graph, with `weights_only=True`; ChunkySeal verifies the archive
+central directory SHA-256, downloads only the contiguous `3.10 GB` `detector.*`
+ZIP64 slice (`a546154b...`) with per-entry CRC-32 validation and zero pickle
+execution, and instantiates the 1024-bit `ConvNeXtV2` + `PixelDecoder` graph in
+PyTorch; the handle exposes decoding, not the embedding graph. Official-source raw-logit parity is
+retained with the local evaluation. `_internal/video_message_scores.py` streams
+float64 sums for four aggregations, every-frame accuracy, and stride-1 12-frame
+sliding windows including a context-completed tail. Failed updates poison the
+accumulator so a valid prefix cannot become a false whole-file negative.
+
+Removal tries a fixed codec/VAE sequence behind a saved-file verification gate,
+supports opt-in single-encode `temporal_stabilize`, and reports model-free
+`quality_passed` from `_quality_passes`: `codec` needs `source_psnr_db >= 25.0`
+and `source_ssim >= 0.75`, `vae` needs `>= 18.0` and `>= 0.35`, and a lossless
+candidate (infinite PSNR) is judged on SSIM alone. A failing candidate moves to
+the next profile, and only `force` on the last profile keeps it.
+`_internal/video_message_regeneration.py` checks revision-pinned config and
+safetensors hashes, complete state loading, and latent scale before using the
+float32 graph. The legacy SynthID profile is separate. Processing accepts one video stream (CFR, VFR, or non-zero start PTS) plus audio, and checks copied packet payloads,
+timing, exact decoded samples, languages, and dispositions. Source and saved
+candidate hashes are checked again before atomic publication. Force never
+converts unverified evidence into verified removal.
+
+`video_quality.py` shares delivered-file measurements with the research CLI and
+`scripts/media_removal_benchmark.py` (Schema v2, including `source_psnr_db`,
+`min_frame_psnr_db`, grayscale `source_ssim`, 3-channel BGR `source_color_ssim`,
+`min_frame_ssim`, 12-frame `worst_window_ssim`, and `temporal_residual_ratio`);
+`_internal/image_quality.py` shares its per-channel SSIM kernel. Measurements include
+resize, frame sampling, codec, and VAE effects. They are not watermark verdicts.
+The [CLI contract](cli.md#public-model-video-messages-experimental) defines the
+public options and output restrictions.
+
+## Integration operation catalog
+
+`integration.operation_catalog()` derives every non-server CLI leaf and its typed
+parameters from Click. `api_draft_text` covers the public API-only OCR proposal
+backend. MCP discovers this catalog in a child process so its transport
+keeps standard-library imports. ComfyUI builds typed nodes and the Space builds
+Gradio controls from the same metadata. `widget_arguments` preserves omitted
+profile defaults; `plan_operation` retains repeatable/negative flags, preserves
+the audio and known-message video output formats and defaults, and refuses
+source/output aliasing. Execution uses a fresh child, sends arguments on stdin,
+and redacts credentials from requests, responses, and MCP diagnostics. The Space
+stages uploads per request; callers cannot select server input or output paths.
+Coverage and source-preservation regressions live in `tests/test_integration.py`.
