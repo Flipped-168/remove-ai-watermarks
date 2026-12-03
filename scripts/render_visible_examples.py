@@ -143,8 +143,16 @@ def _stamp_text_mark(
     if x + gw > w or y + gh > h:
         return None
     at = _glyph_asset(f"{key}_alpha.png")
-    alpha = cv2.resize(at, (gw, gh))
-    alpha = alpha * alpha_mult
+    alpha = cv2.resize(at, (gw, gh)) * alpha_mult
+    if key == "higgsfield":
+        # White italic HIGGSFIELD wordmark plus slanted neon-lime rounded badge on the right ~20%.
+        out = base.copy()
+        roi = out[y : y + gh, x : x + gw].astype(np.float32)
+        fg = np.full((gh, gw, 3), _DEFAULT_STRENGTH, np.float32)
+        fg[:, int(gw * 0.79) :] = (20.0, 250.0, 215.0)
+        a3 = np.clip(alpha, 0.0, 1.0)[:, :, None]
+        out[y : y + gh, x : x + gw] = np.clip(roi * (1.0 - a3) + fg * a3, 0, 255).astype(np.uint8)
+        return out, (x, y, gw, gh)
     return _composite_light(base, alpha, x, y, _STRENGTH.get(key, _DEFAULT_STRENGTH)), (x, y, gw, gh)
 
 
@@ -398,6 +406,14 @@ def _video_mark_frame(key: str, w: int, h: int) -> np.ndarray:
         out[by : by + bh, bx : bx + bw] = np.clip(roi * 0.45 + 32.0 * 0.55, 0, 255).astype(np.uint8)
         txt_alpha = cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0
         return _composite_light(out, txt_alpha, bx + pad_x, by + pad_y, 248)
+    elif key == "runway":
+        tmpl = templates["runway"]
+        th = max(10, round(short * 0.0285))
+        tw = max(36, round(tmpl.shape[1] * th / tmpl.shape[0]))
+        margin = round(short * 0.0417)
+        x, y = w - tw - margin, h - th - margin
+        alpha = (cv2.resize(tmpl, (tw, th)).astype(np.float32) / 255.0) * 0.85
+        return _composite_light(base, alpha, x, y, 248)
     elif key == "generic_ai_label":
         tmpl = templates["generic_ai_label"]
         tw = max(24, round(w * 0.172))

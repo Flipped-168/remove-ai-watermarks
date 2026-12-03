@@ -240,6 +240,51 @@ hashes the implementation module. Inference disables upstream lazy compilation
 locally without changing global Torch settings. `audio.py` vectorizes multi-channel `resample_poly(..., axis=0)`, deduplicates bit-identical dual-mono (`L == R`) channels during detector scans, accepts a pre-inspected `before` `AudioProvenanceReport` on `remove_audio_invisible` and `remove_audio_all` to avoid re-scanning the source, and aborts candidate post-verification on the first positive channel/window (`_stop_on_detected=True`) before running `measure_fidelity` so failed `spectral` attempts skip full-file fidelity decodes. NumPy, SciPy, and neural imports
 remain optional. See [coverage and evidence](audio-video-removal.md).
 
+The public AudioSeal detector reads some unmarked stationary periodic signals as
+marked: whole-clip fractions of 0.99 for a 3000 Hz sine, 0.70 for a 440 Hz sine,
+and 0.88 for a 440 Hz square wave, and 0.61 per second for a 220 Hz sawtooth,
+while its own marks on such tones read anywhere from 0.48 to 1.0. `_read_batch_raw`
+therefore drops detector probabilities inside stationary tonal spans
+(`tonal_mask`). Consecutive 1024-sample frames join a run while their
+Hann-windowed energy stays within `TONAL_MAX_ENERGY_SPREAD` and their normalized
+spectrum within cosine distance `TONAL_MAX_SHAPE_DISTANCE` of the previous frame.
+A run of `TONAL_MIN_RUN_FRAMES` (`TONAL_MIN_EDGE_RUN_FRAMES` when cut by either
+end of the input, so a tone crossing a window boundary is excluded on both
+sides) is masked, with one frame of margin, when its summed frame power holds at
+least `TONAL_MIN_CONCENTRATION` in the strongest 1% of frequency bins (6 of 513;
+sines measure at least 0.9999, square waves 0.90-0.94, a fixed triad 0.89, and
+sawtooth waves 0.78-0.80). Concentration alone does not separate the cases: held
+notes in real music reach 0.99-0.999 per second on a one-second spectrum
+(`spectral_concentration`), and there the detector is reliable (unmarked 0.00,
+marked 0.86-1.0). Their frame energy never stayed within 1% for more than five
+consecutive frames. The scan computes one mask per one-second window on the 16 kHz
+copy and reuses it, mapped by position, for the native-clock item of the same
+samples. `AudioSealReading.tonal_fraction` records the masked share;
+`degenerate` marks a reading with fewer than `TONAL_MIN_EVIDENCE_SAMPLES` (16 kHz
+samples) left, and such a reading is never `detected`. A reading is `assessable`
+when it is positive or `complete`; the other receivers' readings always are.
+`audio.py` keeps every reading, and `_window_reading` sets
+`AudioWindowReading.unverified` when it is not assessable. Such a window counts
+toward a positive but never toward a complete negative, so a pure tone reads
+`unverified`, neither `detected` nor `not_detected`, and a mark elsewhere in the
+same file still reads `detected`. These windows are not `inapplicable`, so
+`scheme="auto"` cannot drop AudioSeal and report a negative from the other
+decoders alone. The status caveat and `verification_failure_reason`
+(`TONAL_UNVERIFIED_REASON`) read the same field, so a removal candidate with such
+a window is unverified, not verified. On 16, 44.1, and 48 kHz inputs (both
+AudioSeal clocks) in WAV, MP3, and AAC, every pure-tone, square, sawtooth, and
+chord window was masked, and none of 1378 one-second windows of instrumental
+music, synthesized speech, alert sounds, and noise was.
+`tests/test_audioseal_tonal.py` guards both directions.
+Neural-codec resynthesis is outside this coverage: after the `combined` or
+`encodec` profile a sine's frame energy varies by 0.6-4%, the same range as the
+sustained synthesizer pads in that music corpus, so the span is not masked and
+the detector again read a 3000 Hz sine and a 220 Hz sawtooth as marked. Removing
+a mark from a file with a tone segment through those profiles can therefore
+report a retained mark; the spectral profile leaves the tone exact and reports
+it unverified. Widening the energy gate to cover codec output would have masked
+held pads, whose readings are correct.
+
 Audio probing retains the declared spatial channel layout. Raw sample encoding
 passes that layout to FFmpeg rather than guessing from the channel count;
 publication and delivered-file fidelity reject a changed known layout. Missing
@@ -351,8 +396,8 @@ explicit `vendor` (`AUDIO_VENDORS`, validated by `normalize_audio_vendor`) or el
 the pre-strip metadata vendor: Google uses only `dac`/`combined` (just `dac`,
 failing closed rather than falling back to `encodec`, when DAC is absent or the
 layout is neither mono/stereo nor a tagged surround layout); ElevenLabs, Suno,
-Udio, OpenAI, Cartesia and Microsoft use `dac`/`encodec`/`combined`; Meta starts
-with `spectral` and Resemble with `dac` then `spectral`. An explicit vendor also
+Udio, OpenAI, Cartesia and Microsoft use `dac`/`encodec`/`combined`; Mirelo, whose
+mark is public AudioSeal, uses `spectral`/`combined`; Meta starts with `spectral` and Resemble with `dac` then `spectral`. An explicit vendor also
 asserts the mark is present, so it implies `allow_unverified`, the invisible stage
 of `remove_audio_all` / `remove_audio_batch`, and the audio-invisible stage of
 `remove_video_all` / `remove_video_batch`. It preserves pre-strip vendor
@@ -870,7 +915,7 @@ are not comparable: selection applies each provider's temporal arbiter and
 takes the first stable result in specificity order (`VIDEO_VISIBLE_MARKS`:
 `sora`, `veo`, `dreamina`, `jimeng`, `jimeng_pill`, `seedance`, `doubao`, `dola`,
 `hailuo`, `vidu`, `wan`, `qwen`, `yuanbao`, `baidu`, `runninghub`, `microsoft`,
-`pixverse`, `luma`, `heygen`, `sync_labs`, `tiktok_ai`,
+`pixverse`, `luma`, `heygen`, `sync_labs`, `tiktok_ai`, `runway`,
 `generic_ai_label`, `kling`), co-selecting spatially disjoint vendor-compatible
 marks (such as `jimeng` + `jimeng_pill` or ByteDance marks + `tiktok_ai`) in a single pass, bypassing optical-flow donor windows outside `[first_dirty - donor_radius, last_dirty + donor_radius]`, and using selective H.264 keyframe GOP stream-copy (`_try_selective_gop_clean_encode`) when untouched GOPs (`>= 30` frames) or keyframe-aligned `--trim-bumper` cuts verify frame-exact, while splitting disjoint
 connected mask components (`_split_disjoint_masks`) so optical-flow donor recovery
@@ -2304,6 +2349,7 @@ be represented by the shared base:
 - [`doubao_engine.py`](../src/remove_ai_watermarks/doubao_engine.py)
 - [`jimeng_engine.py`](../src/remove_ai_watermarks/jimeng_engine.py)
 - [`qwen_engine.py`](../src/remove_ai_watermarks/qwen_engine.py)
+- [`wan_engine.py`](../src/remove_ai_watermarks/wan_engine.py)
 - [`kling_engine.py`](../src/remove_ai_watermarks/kling_engine.py)
 - [`yuanbao_engine.py`](../src/remove_ai_watermarks/yuanbao_engine.py)
 - [`dola_engine.py`](../src/remove_ai_watermarks/dola_engine.py)
@@ -2314,6 +2360,12 @@ be represented by the shared base:
 - [`liblib_engine.py`](../src/remove_ai_watermarks/liblib_engine.py)
 - [`microsoft_engine.py`](../src/remove_ai_watermarks/microsoft_engine.py)
 - [`generic_ai_label_engine.py`](../src/remove_ai_watermarks/generic_ai_label_engine.py)
+- [`openart_engine.py`](../src/remove_ai_watermarks/openart_engine.py)
+- [`genspark_engine.py`](../src/remove_ai_watermarks/genspark_engine.py)
+- [`mindvideo_engine.py`](../src/remove_ai_watermarks/mindvideo_engine.py)
+- [`higgsfield_engine.py`](../src/remove_ai_watermarks/higgsfield_engine.py)
+- [`capcut_engine.py`](../src/remove_ai_watermarks/capcut_engine.py)
+- [`jianying_engine.py`](../src/remove_ai_watermarks/jianying_engine.py)
 
 Qwen is the one image registry row that currently covers two layout families.
 The shared text engine handles `千问AI生成`; `QwenEngine` also scans a square
@@ -2419,6 +2471,23 @@ with large triangular wedges. The aligned sparse mask keeps both frame edges
 untouched and still clears the detector. `force` cannot align a missing detection,
 so it retains the shared geometry-box fallback.
 
+An aligned alpha footprint grows by at least `ALIGNED_ALPHA_HALO_FRAC` of the
+aligned glyph height (`aligned_halo_radius`) when `_aligned_alpha_mask` receives
+`dilate=None`, the default path of every engine; an explicit caller `dilate`
+stays exact. A fixed one- or two-pixel dilation left
+the anti-aliased edge of large renders outside the mask. On that 2048-pixel
+fixture (an 81-pixel glyph box) the 1-pixel Doubao footprint passed the detector
+check after LaMa (confidence 0.17), yet LaMa and MI-GAN redrew every glyph
+outline and the `I` stroke from the remaining ring: the correlation of the
+output's edges with the glyph boundary was 0.19 against 0.89 for the marked
+input. Two pixels still left one stroke, and three left none (-0.03). The
+detector's solid template cannot see such outlines, so
+`tests/test_doubao_engine.py` measures them directly. Doubao tests for its dark
+border stroke around the compact 1-pixel footprint, then grows that footprint to
+the halo radius by dilation, so the margin cannot hide the stroke it looks for.
+Across the visible fixture gallery the halo changed only the Doubao, Kling, Samsung, and generic-label footprints; the
+Samsung example lost a faint ghost of its caption, and no output got worse.
+
 The added outlined Doubao, stacked Yuanbao, Dola, WorkBuddy, Korean and Russian
 Samsung, and beige Microsoft layouts use solid detector-aligned footprints where
 a sparse synthetic glyph mask left visible outlines, sparkles, capsules, or
@@ -2460,6 +2529,22 @@ The Russian `samsung_ru_alpha.png` variant (`_RussianSamsungEngine`) correlates
 clamped horizontal Sobel `|dx|` within a bottom-left horizontal anchor at gate
 0.32 (`provenance_ncc_factor=1.0`), separating pale-background outlined exports
 from unmarked controls while rejecting dark-ink captions on white paper.
+The English (`samsung_en_alpha.png`, `AI-generated content`), Spanish
+(`samsung_es_alpha.png`, `Contenido generado por IA`), and French
+(`samsung_fr_alpha.png`, `Contenu généré par l'IA`) locales share
+`_RussianSamsungEngine` with `scale_basis="short"`, matching Samsung One UI's
+short-side wordmark scaling across portrait, square, and landscape frames while
+avoiding the 0.541 false-positive band that continuous `tophat` reached on
+unmarked Samsung document uploads. Across 74 unmarked Samsung device controls,
+60 tracked fixtures, and 1,498 corpus controls, English controls reached at most
+0.331 (0.259 on unmarked Samsung uploads; strict gate 0.38, `samsung_genai`
+relaxed gate 0.325 vs real positives 0.329-0.550), Spanish controls reached at
+most 0.306 (0.274 on unmarked Samsung uploads; strict gate 0.35, `samsung_genai`
+relaxed gate 0.31 vs real positives 0.338-0.373), and French controls reached at
+most 0.280 (0.245 on unmarked Samsung uploads; strict gate 0.38,
+`provenance_ncc_factor=1.0` vs real positive 0.546). Custom system heart-font
+replacements (`AI-generated c♡ntent`) are non-standard user glyphs and are not
+targeted.
 The exact `(1.0,)` rung on the Italian wordmark matches the measured width at both
 1086 and 2958 pixels and avoids giving clean corners extra scale trials.
 On the original 421 clean backgrounds, nominal constructed detection rose from 81/421
@@ -2469,7 +2554,8 @@ textured content; it is not a production-recall estimate.
 
 The winning template location travels with the score. `SamsungEngine.footprint_mask`
 aligns the captured alpha to that same box and masks only pixels above the measured
-0.05 alpha floor, followed by one pixel of dilation. The asset already contains the
+0.05 alpha floor, followed by one pixel of dilation, or the size-relative
+`ALIGNED_ALPHA_HALO_FRAC` margin when that is larger. The asset already contains the
 solved opacity, whose peak is about 0.38; research renderers must composite it toward
 pure white exactly once. Multiplying it by 0.38 again produced an unrealistically
 faint synthetic mark and invalidated the first Samsung response curve.
@@ -2639,6 +2725,49 @@ and rendered synthetically via `draw_genspark` in
 `scripts/render_vendor_silhouettes.py` (`assets/genspark_alpha.png`). It scores
 0.836 NCC on the confirmed carrier and at most 0.550 across 98 non-Genspark
 evaluation and gallery images, with `DETECT_NCC_THRESHOLD = 0.65`.
+
+#### MindVideo AI, Higgsfield AI, CapCut AI, and Jianying (剪映AI)
+
+Registered 2026-12-01 on `CornerAnchoredBoxTextMarkEngine`
+(`_text_mark_variants.py`), which bounds template correlation to a short-side
+corner anchor window (`_ANCHOR_MAX_X`, `_ANCHOR_MAX_Y`) and enforces row/column
+mean-subtracted 2D glyph correlation (`_MIN_GLYPH_DETAIL_NCC = 0.40`) in
+`_post_gate` so horizontal ceiling tubes, letterbox bars, and separable corner
+grids cannot pass on 1D edge alignment alone, then produces a detector-aligned
+solid box footprint.
+All four were swept against 60 tracked repository fixtures and 1,498 corpus
+controls (0/1,558 false fires at every shipped gate):
+
+- `mindvideo_engine.py` (`tr`, `contrast`, `scale_basis="short"`, gate `0.52`):
+  horizontal-bars play-triangle emblem plus `MindVideo AI` (`draw_mindvideo` in
+  `scripts/render_vendor_silhouettes.py`; the earlier `MindVideo.AI` candidate
+  had inserted a spurious dot and omitted the icon). Confirmed carriers score
+  0.614-0.617 NCC (0.444-0.454 2D detail; post-cv2 removal <= 0.360) vs 0.387 on
+  tracked fixtures and 0.447 raw / 0.059 2D detail on the top ceiling-tube
+  control.
+- `higgsfield_engine.py` (`br`, `tophat`, `scale_basis="short"`,
+  `max_saturation=255`, gate `0.54`, `provenance_ncc_factor=1.0`): bold italic
+  `HIGGSFIELD` (`-0.17` shear) plus slanted neon-lime rounded badge with dark
+  `AI` cutout (`draw_higgsfield`). `max_saturation=255` preserves the bright
+  lime badge (`luma ~216`) that `max_saturation=55` had zeroed out. Paid
+  Higgsfield exports carry `hf-job-id` metadata without any visible mark, so
+  `hf_job` provenance never relaxes the gate. Confirmed carrier scores 0.706 NCC
+  (0.653 2D detail; post-cv2 0.114) vs 0.334 on tracked fixtures and 0.416 on
+  corpus controls.
+- `capcut_engine.py` (`tl`, `contrast`, `scale_basis="short"`, gate `0.52`):
+  plain semi-transparent `CapCut Ai` with a four-point sparkle dot above the `i`
+  stem (`draw_capcut`, not an enclosed pill). Confirmed carrier scores 0.694 NCC
+  (0.619 2D detail; post-cv2 0.144) vs 0.299 on tracked fixtures and 0.403 raw /
+  0.053 2D detail on the top letterbox control. Because international CapCut
+  exports do not carry the Chinese top-left `AI生成` pill, `capcut` joins
+  `{"capcut", "dola", "doubao"}` in `_pill_suppressors()`.
+- `jianying_engine.py` (`br`, `contrast`, `scale_basis="short"`, gate `0.46`):
+  ByteDance's China CapCut (`剪映AI`, `0.107 * short` across portrait and
+  landscape). Confirmed carriers score 0.581-0.583 NCC (0.510 2D detail;
+  post-cv2 0.087-0.104) vs 0.326 on tracked fixtures and 0.333 on corpus
+  controls. Because Jianying exports co-stamp the top-left `AI生成` pill,
+  `_PILL_COMPANION_PRODUCTS = frozenset({"jimeng", "jianying"})` allows a strict
+  `jianying` wordmark to corroborate `jimeng_pill` alongside `jimeng`.
 
 #### Bare-upload pill arm: measured impossible with the current detector (2026-08-28)
 

@@ -89,8 +89,10 @@ Known examples:
   bottom-right template also remains specific to its measured glyph layout,
   although it now handles marks tinted by saturated backgrounds.
 - Samsung detection is calibrated for the Italian
-  `Contenuti generati dall'AI`, Korean `AI로 생성한 콘텐츠`, and Russian
-  `Содержимое, сгенерированное ИИ` text variants.
+  `Contenuti generati dall'AI`, Korean `AI로 생성한 콘텐츠`, Russian
+  `Содержимое, сгенерированное ИИ`, English `AI-generated content`, Spanish
+  `Contenido generado por IA`, and French `Contenu généré par l'IA` text
+  variants.
 - The Jimeng top-left pill has a weak visual detector and is intentionally
   subject to additional product and background checks.
 - The compact LiblibAI top-left pill is generic on its own. Automatic removal
@@ -289,8 +291,15 @@ a negative there does not certify watermark removal. Metadata-only cleaning
 can preserve every decoded audio sample while removing these declarations.
 
 The public Perth v1 model has cross-reacted with synthetic musical negatives
-that never had a watermark embedded. Its response on music does not identify
-Suno's proprietary technology. Quiet sampled windows from AudioSeal, WavMark,
+that never had a watermark embedded, and with plain, amplitude-modulated, and
+swept sine tones. Its response on music does not identify
+Suno's proprietary technology. The public AudioSeal detector cannot assess
+stationary tonal audio such as pure tones, square or sawtooth waves, or fixed
+chords: it reads some unmarked tones as marked. Those spans are excluded and
+reported unverified, so a file that is only a tone has no AudioSeal verdict, and
+a mark elsewhere in the file is still detected. After neural-codec resynthesis
+(`combined` or `encodec`) a tone is no longer recognized as stationary, and the
+detector can read it as a retained mark. Quiet sampled windows from AudioSeal, WavMark,
 or SilentCipher do not certify an entire song or an unsupported provider.
 
 ### Audio and video tracks across standalone and unified commands
