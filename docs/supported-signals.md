@@ -79,6 +79,7 @@ pill detector; the generic pill shape does not attribute LiblibAI on its own.
 | `sync_labs` | Lens-circle icon + `sync.so` | Fixed top-left corner | Anchored temporal recurrence at `>= 0.44` (`>= 0.50` strong), corroborated by Synchronicity Labs C2PA provenance. |
 | `tiktok_ai` | Dark translucent `AI-generated` rounded pill | Fixed bottom-left corner | Requires both top-hat glyph match and pill text-over-background contrast, corroborated by TikTok AI C2PA provenance. |
 | `runway` | Lowercase `runway` wordmark (free tier) | Fixed bottom-right corner | Short-side scaled (`~1/8` short-side width at `~1/24` short-side margins); anchored temporal recurrence at `>= 0.50` (`>= 0.56` strong), corroborated by Runway C2PA provenance while leaving paid C2PA-only Runway clips untouched. |
+| `higgsfield` | Italic `HIGGSFIELD` wordmark + neon-lime `AI` badge (free tier) | Fixed bottom-right corner | Short-side scaled (`~0.2935` short-side width); anchored temporal recurrence at `>= 0.50` (`>= 0.56` strong, `0/85` corpus FPs), exempt from third-party C2PA/TC260 vetoes so hosted HappyHorse, FLUX.3, Kling, Veo, Seedance, and Intone free-tier exports clear cleanly. |
 | `generic_ai_label` | Bare `AI生成` TC260 label | Fixed bottom-right corner | Calibrated at `0/71` corpus FPs; fallback for brand-less TC260 video exports. |
 
 `video identify`, `video visible`, and `video all` share this registry and the
@@ -244,7 +245,7 @@ streaming spectral, neural-codec (EnCodec, and 44.1 kHz DAC and SNAC both defaul
 `preserve_hf_hz=14000.0` on `>= 44.1 kHz` tracks), and
 combined processing. The 44.1 kHz DAC codec profile handles mono, raw mid/side
 stereo, and tagged 5.1/7.1 surround and is what `auto` selects when pre-strip
-metadata or an explicit audio vendor names ElevenLabs, Google SynthID, or
+metadata or an explicit audio vendor names ElevenLabs, Producer.ai, Google SynthID, or
 another wideband AI audio cohort. None implements a SynthID decoder.
 Default removal requires a
 source-positive and saved-output-negative check; resistant and incomplete
@@ -436,11 +437,12 @@ open DWT-DCT watermark used by some Stable Diffusion, SDXL, and FLUX workflows.
 That signal is carrier and transformation sensitive, so a negative is still
 not a universal clean verdict.
 
-Video identification exposes `invisible_watermark_hints` for registered
-C2PA-declared watermark schemes and supported SynthID metadata. It also infers
-Amazon Nova Reel from AI-asserting Bedrock video provenance, following
-[Amazon's Nova Reel service card](https://docs.aws.amazon.com/ai/responsible-ai/nova-reel/overview.html).
-These hints do not verify a surviving pixel watermark or successful removal.
+Video and audio identification expose `invisible_watermark_hints` for registered
+C2PA-declared watermark schemes, supported SynthID metadata, and vendor-documented
+waveform/video watermark policies (such as Amazon Nova Reel on AI-asserting Bedrock
+video provenance, following
+[Amazon's Nova Reel service card](https://docs.aws.amazon.com/ai/responsible-ai/nova-reel/overview.html)).
+These hints do not verify a surviving pixel/waveform watermark or successful removal.
 Registered fingerprint algorithms remain metadata, outside the watermark hints.
 
 ## Provider overview
@@ -459,10 +461,10 @@ Registered fingerprint algorithms remain metadata, outside the watermark hints.
 | Adobe Firefly | None registered | Optional TrustMark decoder and neural remover (`P`, `Q`, `C`); diffusion fallback when C2PA declares `com.adobe.trustmark.*` | C2PA |
 | Midjourney | None registered | No registered pixel decoder | EXIF, XMP, and IPTC signals |
 | Luma AI | None registered | No registered pixel decoder | PNG text generator tags (Uni-1) |
-| ByteDance generators | Doubao, Jimeng, Dola, and Seedance marks | Seedance reconstruction (`seedance` and CUDA `wan21-seedance`); no local pixel decoder | TC260 AIGC (Doubao, Jimeng, Volcano Engine), supported C2PA (Dreamina, Dola, Pippit AI, BytePlus), and exact app-export AIGC disclosures |
+| ByteDance generators | Doubao, Jimeng, Dola, and Seedance marks | Seedance reconstruction (`seedance` and CUDA `wan21-seedance`); no local pixel decoder | TC260 AIGC (Doubao, Jimeng, Volcano Engine), supported C2PA (Dreamina, Dola, Pippit, BytePlus), and exact app-export AIGC disclosures |
 | Tencent Yuanbao and WorkBuddy | Yuanbao and WorkBuddy image marks | No registered pixel decoder | TC260 AIGC (with raw-hex SM2 `SecurityData` on Yuanbao) |
 | Meitu, vivo, Xiaomi, and Agnes AI | Generic `AI生成` label on vivo and Xiaomi Gallery AI edits | No registered pixel decoder | TC260 AIGC producer attribution |
-| Sync Labs, PixelBin.io, and TikTok AI | None registered | No registered pixel decoder | C2PA attribution |
+| sync. labs, Pixelbin, and TikTok AI | None registered | No registered pixel decoder | C2PA attribution |
 | Qwen | Qwen mark | No registered pixel decoder | TC260 AIGC |
 | Kling AI | Kling AI image and video marks | No pixel-domain mark found on tested exports (`provider-original.mp4`, `Kling 3.0 Turbo`, `Kling O3 Standard` with AAC audio, `Kling Image v3`); `kling.ai/detection`'s `"Invisible watermark"` row reads the H.264 `kling-ai` SEI tag (`3/3` MP4 originals `Detected -> Not detected` after lossless `video metadata --remove`) | TC260 AIGC and the video SEI tag (verified `0/5` on `kling.ai/detection` after lossless metadata/SEI strip) |
 | Vidu (ShengShu) | Vidu video mark | No registered pixel decoder | TC260 AIGC in the MP4 `AIGC` key |

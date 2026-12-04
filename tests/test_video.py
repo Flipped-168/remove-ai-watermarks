@@ -1290,6 +1290,7 @@ class TestVideoProvenanceApi:
             "sync_labs",
             "tiktok_ai",
             "runway",
+            "higgsfield",
             "generic_ai_label",
             "kling",
         )
@@ -3896,7 +3897,7 @@ class TestSignalDiscovery20261027VideoGaps:
                     "claim_generator": "Sync Labs sync-3",
                     "issuer": "Sync Labs",
                 },
-                "Sync Labs",
+                "sync. labs",
             ),
             (
                 {
@@ -3953,7 +3954,7 @@ class TestSignalDiscovery20261027VideoGaps:
                     "aigc_label": "China AIGC label (TC260)",
                     "aigc_producer": "00119144030008867405X210003",
                 },
-                "ByteDance Dreamina",
+                "ByteDance Jimeng AI",
             ),
             (
                 {
@@ -3972,6 +3973,14 @@ class TestSignalDiscovery20261027VideoGaps:
         from remove_ai_watermarks.video import _platform_from_video_metadata
 
         assert _platform_from_video_metadata(markers) == expected_platform
+
+    def test_jimeng_and_dreamina_keep_separate_platform_names(self):
+        from remove_ai_watermarks.video import _VISIBLE_PLATFORM
+        from remove_ai_watermarks.watermark_registry import get_mark
+
+        assert _VISIBLE_PLATFORM["dreamina"] == "ByteDance Dreamina"
+        assert _VISIBLE_PLATFORM["jimeng"] == _VISIBLE_PLATFORM["jimeng_pill"] == "ByteDance Jimeng AI"
+        assert get_mark("jimeng").platform == "ByteDance Jimeng AI (visible 即梦AI mark detected)"
 
     def test_foreign_tc260_producer_vetoes_non_matching_video_marks(self):
         from remove_ai_watermarks.video_visible import contradicts_video_provenance
@@ -4465,3 +4474,17 @@ class TestVideoInvisibleStabilizeKeepFpsAndFourLayerAll:
         )
         assert b_res.items[0].audio_verification_scope == ("audioseal",)
         assert b_res.items[0].audio_quality_passed is True
+
+
+def test_google_flow_music_video_is_not_recommended_synthid_cleanup(monkeypatch):
+    from remove_ai_watermarks import video
+    from remove_ai_watermarks._internal.constants import GOOGLE_FLOW_MUSIC_PLATFORM
+
+    def recipe(platform: str) -> str | None:
+        monkeypatch.setattr(video, "_platform_from_video_metadata", lambda _markers: platform)
+        return video._recommend_video_recipe(
+            markers={}, selected_mark=None, claims_ai=True, invisible_hints=(), audio_streams=()
+        )
+
+    assert "--invisible" in (recipe("Google Veo") or "")
+    assert "--invisible" not in (recipe(GOOGLE_FLOW_MUSIC_PLATFORM) or "")

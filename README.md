@@ -17,9 +17,9 @@ npx skills add wiltodelta/remove-ai-watermarks    # agent skill for Claude Code,
 ```
 
 Video support covers provenance identification, complete visible-plus-metadata
-cleaning, directory batches, 23 visible AI video marks (including Sora, Veo,
+cleaning, directory batches, visible AI video marks (including Sora, Veo,
 Seedance, Doubao, Dola, Hailuo AI, Vidu, Wan, Qwen, PixVerse, Luma AI, HeyGen,
-Sync Labs, TikTok AI, and Kling AI) with selective GOP stream-copy, and
+sync. labs, TikTok AI, and Kling AI) with selective GOP stream-copy, and
 oracle-certified native-resolution 2D VAE and 3D `Wan 2.1`
 regeneration for video SynthID and Seedance removal.
 
@@ -383,7 +383,7 @@ remove-ai-watermarks all data/fixtures/provenance/google-gemini-omni-app.mp4 -o 
 remove-ai-watermarks all data/fixtures/provenance/dreamina-seedance-2-mini.mp4 -o seedance_clean.mp4
 remove-ai-watermarks video message marked.mp4 -o clean.mp4 --scheme videoseal
 
-# Audio (AudioSeal, WavMark, Perth, SilentCipher, Google SynthID, ElevenLabs, Cartesia)
+# Audio (AudioSeal, WavMark, Perth, SilentCipher, Google SynthID, Producer.ai, ElevenLabs, Cartesia)
 remove-ai-watermarks all track.wav -o track_clean.wav
 remove-ai-watermarks all speech.mp3 -o speech_clean.mp3 --vendor elevenlabs
 ```

@@ -564,7 +564,7 @@ class TestIdentifyNonPng:
         report = identify(path, check_visible=False, check_invisible=False)
 
         assert report.is_ai_generated is True
-        assert report.platform == "fal.ai"
+        assert report.platform == "fal"
         assert report.confidence == "high"
         assert any(signal.name == "c2pa" and "fal-ai/hunyuan-image" in signal.detail for signal in report.signals)
 
@@ -619,7 +619,7 @@ class TestIdentifyNonPng:
         path = self._c2pa_jpeg(tmp_path, b"fal - Features & Labels Inc. fal-ai/seedvr trainedAlgorithmicMedia")
         r = identify(path, check_visible=False, check_invisible=False)
         assert r.is_ai_generated is True
-        assert r.platform == "fal.ai"
+        assert r.platform == "fal"
 
     def test_bria_attributed_without_source_type(self, tmp_path: Path):
         # Bria signs as "Bria Artificial Intelligence" with source type ``empty``
@@ -756,7 +756,7 @@ class TestIdentifyDiscoveredC2paSigners:
         ("issuer", "claim_generator", "platform"),
         [
             ("xAI Grok Imagine", "c2pa-rs", "xAI Grok Imagine"),
-            ("Producer.ai", "producer_ai", "Producer.ai"),
+            ("Producer.ai", "producer_ai", "Google Flow Music"),
             ("", "FastVid", "FastVid"),
             ("SPRING (SG) PTE. LTD.", "c2pa-rs", "SPRING (SG) PTE. LTD."),
         ],
@@ -2373,6 +2373,45 @@ class TestRegistryTokenMatching:
         assert "Adobe" in registry_word_matches("Adobe_Firefly", C2PA_ISSUERS)
         assert "Firefly" in registry_word_matches("Adobe_Firefly", C2PA_AI_TOOLS)
 
+    @pytest.mark.parametrize(
+        ("name", "expected"), [("dreamina-seedance-2-5", "dreamina-seedance-2-5"), ("bad\nname", None), (7, None)]
+    )
+    def test_action_model_name_is_read(self, name: object, expected: str | None):
+        from remove_ai_watermarks._internal.c2pa import markers_claim_ai
+        from remove_ai_watermarks.video import _platform_from_video_metadata
+
+        store = {
+            "active_manifest": "m",
+            "manifests": {
+                "m": {
+                    "signature_info": {"issuer": "Byteplus Pte. Ltd."},
+                    "assertions": [
+                        {
+                            "label": "c2pa.actions.v2",
+                            "data": {
+                                "actions": [
+                                    {
+                                        "action": "c2pa.created",
+                                        "softwareAgent": {"name": "byteplus-modelark-us"},
+                                        "parameters": {"model_name": name},
+                                        "digitalSourceType": "http://cv.iptc.org/newscodes/digitalsourcetype/"
+                                        "trainedAlgorithmicMedia",
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                }
+            },
+        }
+        info = c2pa_info_from_manifest_store(store)
+        assert info.get("ai_model") == expected
+        # The model name must not turn the signer into another ByteDance product.
+        markers = {key: str(info[key]) for key in ("issuer", "ai_model", "source_type") if key in info}
+        assert _platform_from_video_metadata(markers) == "BytePlus (ByteDance)"
+        # A model name alone is no AI claim: an editor can record one for a camera clip.
+        assert not markers_claim_ai({"c2pa_manifest": "present", "ai_model": "denoise-v2"})
+
     @staticmethod
     def _unknown_signer_report(tmp_path: Path, raw_extra: bytes = b"", agent: str = "Example Renderer"):
         """A reader-decoded AI manifest from an unregistered signer, with ``raw_extra`` in its bytes."""
@@ -2687,7 +2726,7 @@ class TestSignalDiscovery20261027Gaps:
                     "source_type": "compositeWithTrainedAlgorithmicMedia (AI-enhanced)",
                     "ai_source_kind": "enhanced",
                 },
-                "Sync Labs",
+                "sync. labs",
             ),
             (
                 {
@@ -2697,7 +2736,7 @@ class TestSignalDiscovery20261027Gaps:
                     "source_type": "compositeWithTrainedAlgorithmicMedia (AI-enhanced)",
                     "ai_source_kind": "enhanced",
                 },
-                "PixelBin.io",
+                "Pixelbin",
             ),
             (
                 {
@@ -2718,7 +2757,7 @@ class TestSignalDiscovery20261027Gaps:
                     "ai_tool": "Pippit",
                     "c2pa_identity_ai": True,
                 },
-                "ByteDance Pippit AI",
+                "ByteDance Pippit",
             ),
         ],
     )
@@ -3174,6 +3213,6 @@ class TestNov2026CorpusProvenanceAdditions:
         assert rep.integrity_clashes == []
 
     def test_workbuddy_tc260_attributes_video_platform(self):
-        from remove_ai_watermarks.video import _tc260_video_platform
+        from remove_ai_watermarks.metadata import tc260_video_platform
 
-        assert _tc260_video_platform("911101085636549482") == "Tencent WorkBuddy"
+        assert tc260_video_platform("911101085636549482") == "Tencent WorkBuddy"

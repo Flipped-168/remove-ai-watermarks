@@ -389,6 +389,8 @@ _VENDOR_PLATFORM_NEEDLES = {
 
 def c2pa_vendor_platform(text: str) -> str | None:
     """Platform of the first C2PA AI vendor ``text`` names as a whole word, case-insensitively."""
+    if not text:
+        return None
     return _first_word_match(text.casefold(), _VENDOR_PLATFORM_NEEDLES)
 
 
@@ -546,6 +548,7 @@ def _structured_manifest_fields(store: dict[str, Any]) -> dict[str, Any]:
     source_types: list[str] = []
     soft_binding_algorithms: list[str] = []
     soft_binding_values: list[str] = []
+    model_names: list[str] = []
     # Raw signer/generator identity strings, used to scope SynthID evidence to
     # the vendor that actually asserted the manifest. A vendor token appearing
     # anywhere else in the chain (e.g. Microsoft Designer's "Azure OpenAI
@@ -624,7 +627,12 @@ def _structured_manifest_fields(store: dict[str, Any]) -> dict[str, Any]:
                     source_types.append(ingredient_source)
                 continue
             if isinstance(label, str) and label.startswith("c2pa.ai-disclosure") and isinstance(data, dict):
-                ai_disclosures.append(cast("dict[object, object]", data))
+                disc = cast("dict[object, object]", data)
+                ai_disclosures.append(disc)
+                for m_key in ("modelName", "modelIdentifier"):
+                    m_val = disc.get(m_key)
+                    if isinstance(m_val, str):
+                        add_tool_matches(m_val)
                 continue
             if not (isinstance(label, str) and label.startswith("c2pa.actions") and isinstance(data, dict)):
                 continue
@@ -646,6 +654,9 @@ def _structured_manifest_fields(store: dict[str, Any]) -> dict[str, Any]:
                     source_types.append(source_type)
                 parameters = action.get("parameters")
                 if isinstance(parameters, dict):
+                    model_name = cast("dict[object, object]", parameters).get("model_name")
+                    if isinstance(model_name, str) and model_name.isprintable() and 0 < len(model_name) <= 256:
+                        model_names.append(model_name)
                     adobe_source_type = cast("dict[object, object]", parameters).get("com.adobe.digitalSourceType")
                     if isinstance(adobe_source_type, str):
                         source_types.append(adobe_source_type)
@@ -664,6 +675,8 @@ def _structured_manifest_fields(store: dict[str, Any]) -> dict[str, Any]:
         info["ai_tool"] = ", ".join(tools)
     if actions:
         info["actions"] = ", ".join(actions)
+    if model_names:
+        info["ai_model"] = ", ".join(dict.fromkeys(model_names))
     signer_identity_asserts_ai = not C2PA_IDENTITY_AI_ORGS.isdisjoint(issuers)
     if claim_generator_asserts_ai or signer_identity_asserts_ai:
         info["c2pa_identity_ai"] = True
@@ -799,6 +812,27 @@ def soft_binding_labels(entries: Iterable[C2paSoftBindingAlgorithm], *, kind: st
             if kind is None or entry.kind == kind
         }
     )
+
+
+_UNAMBIGUOUS_WATERMARK_LABELS: frozenset[str] = frozenset(
+    set(soft_binding_labels(C2PA_SOFT_BINDING_REGISTRY, kind="watermark"))
+    - set(soft_binding_labels(C2PA_SOFT_BINDING_REGISTRY, kind="fingerprint"))
+)
+
+
+def c2pa_watermark_soft_binding_hints(markers: dict[str, str]) -> set[str]:
+    """Extract registered C2PA watermark soft-binding labels from container markers, excluding fingerprints."""
+    hints: set[str] = set()
+    if alg := markers.get("soft_binding_algorithm"):
+        hints.update(soft_binding_labels(soft_binding_registry_entries_in(alg.encode()), kind="watermark"))
+    # The byte-scan fallback exposes labels without identifiers; a label shared
+    # with a fingerprint (Trufo PawPrint) cannot establish the algorithm kind.
+    if soft_binding := markers.get("soft_binding"):
+        declared_labels = f", {soft_binding}, "
+        hints.update(label for label in _UNAMBIGUOUS_WATERMARK_LABELS if f", {label}, " in declared_labels)
+    if "synthid_watermark" in markers:
+        hints.add("SynthID")
+    return hints
 
 
 def _ordered_matches(buffer: bytes, registry: dict[bytes, str]) -> list[str]:
@@ -1160,6 +1194,7 @@ C2PA_STRUCTURAL_MARKERS: frozenset[str] = frozenset(
         "c2pa_manifest",
         "claim_generator",
         "ai_tool",
+        "ai_model",
         "c2pa_spec",
         "issuer",
         "actions",
@@ -1176,6 +1211,41 @@ C2PA_STRUCTURAL_MARKERS: frozenset[str] = frozenset(
 )
 
 
+# Metadata keys whose presence alone states AI origin. Anything else a container can
+# carry (validation fields, transport keys, ``app_provenance``) is neutral.
+_AI_MARKER_KEYS: frozenset[str] = frozenset(
+    {
+        "audio_generator",
+        "aigc_label",
+        "app_aigc",
+        "kling_sei",
+        "ai_sei",
+        "ai_obu",
+        "xai_signature",
+        "ai_system",
+        "huggingface_job",
+        "samsung_genai",
+        "exif_generator",
+        # Reported by isobmff.ai_metadata_tags only when the value names Topaz AI.
+        "description",
+        "com.apple.quicktime.description",
+    }
+)
+
+
+def _marker_key_asserts_ai(key: str) -> bool:
+    """Return whether a non-C2PA metadata key is an AI declaration by itself."""
+    from remove_ai_watermarks.metadata import TOPAZ_VIDEO_METADATA_KEYS, is_ai_key
+
+    if key in _AI_MARKER_KEYS:
+        return True
+    lowered = key.lower()
+    if lowered in TOPAZ_VIDEO_METADATA_KEYS:
+        return True
+    # ``Software`` names any encoder, and the c2pa/synthid keys are judged with the manifest.
+    return "c2pa" not in lowered and "synthid" not in lowered and lowered != "software" and is_ai_key(key)
+
+
 def _claim_generator_asserts_ai(value: str) -> bool:
     if not value:
         return False
@@ -1190,9 +1260,14 @@ def markers_claim_ai(markers: dict[str, str]) -> bool:
     if not markers:
         return False
 
-    source_type = markers.get("source_type", "")
-    if any(key not in C2PA_STRUCTURAL_MARKERS and key != "source_type" for key in markers):
+    if any(_marker_key_asserts_ai(key) for key in markers):
         return True
+    # A failed binding or signature establishes nothing, as on the image path.
+    if c2pa_info_has_invalid_credential(markers):
+        return False
+    if "synthid_watermark" in markers:
+        return True
+    source_type = markers.get("source_type", "")
     source_type_cf = source_type.casefold()
     if (
         "trainedalgorithmicmedia" in source_type_cf

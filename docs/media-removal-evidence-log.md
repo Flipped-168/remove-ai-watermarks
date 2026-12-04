@@ -76,12 +76,12 @@ cohort.
 
 The first frozen native Veo audio pass subsequently produced an explicit
 Google SynthID-negative for the saved BigVGAN L/R output, with an explicit
-source-positive in the same Gemini account/pass. The EnCodec6 output remained
+source-positive in the same Gemini pass. The EnCodec6 output remained
 explicitly SynthID-positive there. Independent-channel vocoding changed stereo
 coherence; a separate fixed M/S quality arm improved measured channel
 correlation and side/mid power on Veo and the two retained speech recordings.
 Once Chrome transport recovered, the frozen native Veo M/S file received
-explicit SynthID-negative replies in separate configured accounts, with exact
+explicit SynthID-negative replies in separate sessions, with exact
 source and resampling-only files positive in those same passes, whereas a
 different native Veo Lite generation and an independent speech pass retained
 SynthID after the same fixed BigVGAN M/S processing. Thus plain BigVGAN M/S has
@@ -242,7 +242,7 @@ In Wave 6 (2026-11-21):
     `AudioSeal = (0.2955, 0.3054)` (unchanged removal).
   - Kept as an explicit opt-in (`preserve_hf_hz`) so oracle-certified full-band `DAC`
     defaults for Google SynthID, ElevenLabs, and `SilentCipher-44k` remain untouched.
-- **Official `synthid.com` Live Audio Oracle Checks (2026-11-22, signed-in Chrome direct route)**:
+- **Official `synthid.com` Live Audio Oracle Checks (2026-11-22)**:
   - `SNAC 44.1 kHz` (`q=3`, `hubertsiuzdak/snac_44khz`): **`2/2` `not_detected`** (`SynthID was not detected`)
     on both source-positive Google audio tracks:
     - `higgsfield-veo-3-1-lite_snac_q3.wav` (`sha256:08457e6fa490a9cc394a9890588020afddbbdd5f5898b3841d213e2ce4e424a0`)
@@ -276,7 +276,7 @@ In Wave 9 (2026-11-22, `v0.70.0`):
     `0.0139` (`frac=0.0008`, lower `RMS err 0.05277 -> 0.04990`).
 
 In Wave 11 (2026-11-22, `v0.73.0`):
-- **Live Google Gemini SynthID oracle checks (`gemini.google.com/u/1/app`, `2/2` `not_detected`)**:
+- **Live Google Gemini SynthID oracle checks (`gemini-web`, `2/2` `not_detected`)**:
   - `higgsfield-veo-3-1-lite_dac_hf14k_v071.wav`
     (`sha256:94215d0981e47778dc38db06aae9c4cbde2627e972fedeea691c15a72cf11f0b`,
     `DAC 44.1 kHz` `q=3` + `preserve_hf_hz=14000.0`, `quality_passed=True`):
@@ -301,7 +301,7 @@ In Wave 11 (2026-11-22, `v0.73.0`):
 
 In Wave 12 (2026-11-23, `v0.74.0`):
 - **Live Google Gemini SynthID oracle check on `SNAC 44.1 kHz + preserve_hf_hz=14000.0`**
-  (`gemini.google.com/u/1/app/e7c5c997ababf122` & `/u/1/app/a334f969227f34ff`):
+  (`gemini-web`; hash rows in `data/evaluations/audio-synthid-oracle.csv`):
   - `veo_snac_hf14k.wav` (`sha256:16aba611ab22c73df45995035169234a0d08effaad01b2cca69c13656edffe2c`,
     `hubertsiuzdak/snac_44khz@873ebef9718b89660340c6f55a2b515e98cfa1d9`, `q=3`, `preserve_hf_hz=14000.0`,
     `quality_passed=True` on `higgsfield-veo-3-1-lite.mp4`): **`not_detected`**
@@ -371,7 +371,7 @@ In Wave 13 (2026-11-24, `v0.75.0`):
 
 In Wave 14 (2026-11-26, `v0.76.0`):
 - **Live Google Gemini SynthID oracle certification of native-resolution + native-FPS guided 2D `synthid`**
-  (`gemini.google.com/u/1/app/78a7b2439b97f3e1` & `/u/1/app/279dc48d99564bf2`):
+  (`gemini-web`; hash rows in `data/evaluations/video-synthid-oracle.csv`):
   - `gemini_omni_flash_synthid_2d_native.mp4` (`sha256:701d93cc378ffba1ef4ede332289b5516b96420d1578b5cc4ccdbc80f0f6e898`,
     derived from silent video stream of `data/fixtures/provenance/google-gemini-omni-flash-api.mp4`,
     `1280x720 @ 24.0 fps`, `240` frames, `vae=stabilityai/sd-vae-ft-mse`, `noise_std=0.15`, `long_side=512`,
@@ -409,5 +409,14 @@ In Wave 15 (2026-11-28, `v0.77.0`):
 - **Audio batching, 7-container mux parity, and FFmpeg 9.1 fixes**:
   - Added length-grouped `audioseal.read_batch(..., batch_size=8)` (`0.308s -> 0.230s`, `1.34x` faster on CPU and batching interleaved 16 kHz + 24/48 kHz windows), `load_pinned_detector(device=...)`, dual-mono (`L == R`) channel deduplication (`1.270s` on 30s 44.1 kHz stereo), first-batch post-verification abort before `measure_fidelity`, and `before=` report reuse on `remove_audio_invisible` / `remove_audio_all`.
   - Extended `video_audio` (`remove_video_audio` and `remove_video_audio_all_streams`) to `.avi` (float PCM) and `.flv` (192 kbps AAC), added `include_audio_invisible="auto"` with Google/Veo DAC routing in `remove_video_all`, and repaired FFmpeg 9.1 `Lavc63.24+` MPEG-2 (`<= 24 kHz`) MP3 `encoder_delay` (`47 -> 576`) plus `-sws_flags neighbor` on 16-bit `yuv420p10le -> bgr48le` video decodes.
+
+In Wave 16 (2026-12-02, 3-mode AV provider certification & `Producer.ai` SynthID):
+- **Full-AV (`track=both`), standalone `.mp3`, and `Producer.ai` SynthID oracle certification (`gemini-web`)**:
+  - Certified full-AV `track=both` (`2D synthid` + `44.1 kHz DAC`) on `data/fixtures/provenance/higgsfield-veo-3-1-lite.mp4` (`sha256:7d70349f2df71dbae94cd97cb4be593a7eb45a730350c4829c3a25f1f895c7eb`, `PSNR = 24.9000 dB`, `SSIM = 0.7905`, `TRR = 1.2561` -> `not_detected`) and metadata-stripped 4-layer `data/fixtures/visible/veo/provider-original.mp4` (`sha256:069dfaf4b0068ee23f154c9e07fa2c6f9ad53f8a6e0083c54251636463f4b3e0`, `PSNR = 32.8190 dB`, `SSIM = 0.9780`, `TRR = 1.5859` -> `not_detected`) in `data/evaluations/video-synthid-oracle.csv`.
+  - Certified standalone `.mp3` extracted from `data/fixtures/visible/veo/provider-original.mp4` (`source_mp3_control` `sha256:97107e76a0959560...` -> `detected` `0:00-0:08`; `dac` `sha256:630183aa8f8fd624...` -> `not_detected`) in `data/evaluations/audio-synthid-oracle.csv`, plus full-length C2PA-stripped standalone Google (`2m47s`) and `Producer.ai` (`3m00s`, `issuer="Producer.ai"`, `claim_generator="producer_ai"`) songs (`detected` across full duration -> `not_detected` after chunked `44.1 kHz DAC`).
+- **Chunked conv1d stem inference (`run_chunked_model_stem`), `AudioProvenanceReport` parity, `Producer.ai` (`"producer"`) cohort, real-provider visible video fixes, and `--provider-matrix`**:
+  - Added hop-aligned ~20 s conv1d stem chunking with ~0.56 s two-sided context and `sin^2`/`cos^2` C1 crossfade in `_internal/audio_dac.py` and `_internal/audio_snac.py` for stems `> 30 s` while keeping `<= 30 s` bit-identical; added `"producer"` to `AUDIO_VENDORS` and `CERTIFIED_AUTO_AUDIO_VENDORS`; aligned `AudioProvenanceReport` (`is_ai_generated`, `confidence`, `platform`, `has_ai_metadata`, `resolved_vendor`) via shared `metadata.platform_from_container_metadata`.
+  - Repaired `detect_wan_frame` (`kernel_size = max(3, round(th * 0.45) | 1)`, `zero_border=True`) and `_JIMENG_PILL_WEAK_CONFIDENCE` / `_JIMENG_PILL_STRONG_CONFIDENCE` (`0.275` / `0.295`) on real H.264 `yuv420p`-encoded provider rasters (`TestVideoGallery`), and added `--provider-matrix` (`run_provider_mode_matrix`) to `scripts/media_removal_benchmark.py`.
+
 
 

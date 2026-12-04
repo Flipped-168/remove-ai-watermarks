@@ -39,8 +39,8 @@ Exact Suno and Suno Studio creation comments are supported as unsigned
 `audio_generator` declarations when ffprobe is installed. The parser requires
 a valid complete timestamp and, outside Studio, a canonical UUID. Audio-only
 ISOBMFF comments are blanked without moving media offsets. Other supported
-audio containers use stream-copy removal, which drops container tags and
-chapters, including ordinary ones. Attached cover images are allowed;
+audio containers use stream-copy removal, which keeps ordinary
+tags and chapters unless `--remove-all` is passed. Attached cover images are allowed;
 a comment on an audio/video clip does not attribute its video pixels.
 
 Suno C2PA credentials, an embedded fingerprint declaration, and a waveform
@@ -60,7 +60,8 @@ model. Do not select a production-provider remover from this response alone.
 
 | Generator | Metadata / C2PA identification | Waveform watermark & verifier status | `remove_audio_all(..., include_invisible=True)` (`Auto`) | Explicit `vendor="..."` (including metadata-stripped audio) |
 | --- | --- | --- | --- | --- |
-| Google (Lyria, NotebookLM, Gemini audio) | Signed Google C2PA / `synthid_watermark` (`resolved_vendor="google"`) | Proprietary SynthID audio; no public local detector; 44.1 kHz 3-codebook DAC (`preserve_hf_hz=14000.0`) certified `not_detected` on remote Gemini/SynthID oracles | Strips metadata + auto-regenerates via DAC (`regenerated=True`, `verified_removed=None`, `removal_outcome="regenerated_unverified"`) | `vendor="google"` regenerates via DAC (`removal_outcome="regenerated_unverified"`) |
+| Google (Lyria, NotebookLM, Gemini audio) | Signed Google C2PA / `synthid_watermark` (`resolved_vendor="google"`) | Proprietary SynthID audio; no public local detector; 44.1 kHz 3-codebook DAC (`preserve_hf_hz=14000.0`, chunked above 30 s) certified `not_detected` on remote Gemini/SynthID oracles across video-extracted `.mp3` and full-length standalone songs | Strips metadata + auto-regenerates via DAC (`regenerated=True`, `verified_removed=None`, `removal_outcome="regenerated_unverified"`) | `vendor="google"` regenerates via DAC (`removal_outcome="regenerated_unverified"`) |
+| Producer.ai (Google Labs / Lyria) | Signed `Producer.ai` C2PA (`issuer="Producer.ai"`, `claim_generator="producer_ai"`, `resolved_vendor="producer"`) | First-party Google SynthID waveform watermark (`0:00-3:00` positive on `gemini-web` even after C2PA stripping); chunked 44.1 kHz 3-codebook DAC certified `not_detected` on `gemini-web` | Strips metadata + auto-regenerates via DAC (`regenerated=True`, `verified_removed=None`, `removal_outcome="regenerated_unverified"`) | `vendor="producer"` regenerates via DAC (`removal_outcome="regenerated_unverified"`) |
 | ElevenLabs | Signed `Eleven Labs` C2PA (`resolved_vendor="elevenlabs"`) | Proprietary waveform mark; no local public weights; DAC / EnCodec / combined certified `is_detected: false` via `elevenlabs-api` | Strips metadata + auto-regenerates via DAC (`regenerated=True`, `verified_removed=None`, `removal_outcome="regenerated_unverified"`) | `vendor="elevenlabs"` regenerates via DAC (`removal_outcome="regenerated_unverified"`) |
 | Suno | Signed `Suno Inc` C2PA + unsigned `audio_generator` creation comments (`resolved_vendor="suno"`) | `suno.com/suno-credentials` verifies C2PA only; no public or oracle waveform verifier | Strips C2PA/comments losslessly and preserves audio (`regenerated=False`, `waveform_action="preserved"`, `removal_outcome="preserved"`) unless a public decoder fires or `allow_unverified=True` | `vendor="suno"` regenerates via 44.1 kHz DAC (`removal_outcome="regenerated_unverified"`) |
 | Udio | Signed `Udio` C2PA / creator tags (`resolved_vendor="udio"`) | No public or oracle waveform verifier | Strips metadata losslessly and preserves audio (`regenerated=False`, `waveform_action="preserved"`, `removal_outcome="preserved"`) unless a public decoder fires or `allow_unverified=True` | `vendor="udio"` regenerates via 44.1 kHz DAC (`removal_outcome="regenerated_unverified"`) |
@@ -425,7 +426,7 @@ audio), 44.1 kHz DAC (`--method dac`, default `preserve_hf_hz=14000.0` on
 `>= 44.1 kHz` tracks), and 44.1 kHz multi-scale SNAC (`--method snac`) neural
 resynthesis. Default `--method auto` tries spectral then combined for AudioSeal
 and Perth v1, neural then combined for WavMark and SilentCipher-44k, routes
-wideband AI audio cohorts (ElevenLabs, Google SynthID, Suno, Udio, etc.) to
+wideband AI audio cohorts (ElevenLabs, Producer.ai, Google SynthID, Suno, Udio, etc.) to
 `dac`, and uses combined when multiple schemes require joint removal. Explicit
 `spectral`, `encodec`, `combined`, `dac`, or `snac` fixes one profile. The
 default publishes `.wav`, `.flac`, `.mp3`, `.m4a`, `.ogg`, `.oga`, `.opus`,
@@ -497,10 +498,10 @@ window. This supports a bounded fallback, not a universal success claim.
 ### Native SynthID audio check
 
 A frozen four-file package contains an extracted Veo audio source, its PCM16
-control, a clean system voice, and a combined-processing candidate. The personal
-and Lorsey Gemini slots detected SynthID in both source controls and the candidate,
+control, a clean system voice, and a combined-processing candidate. Slots A
+and B detected SynthID in both source controls and the candidate,
 while the clean voice was negative. Thus this candidate did not remove that native
-mark. Veedma's control request stalled; Veryfi's control response was ambiguous.
+mark. Slot C's control request stalled; slot D's control response was ambiguous.
 Their remaining candidate rows were left unsubmitted. The anonymous detector
 requested sign-in; the existing authenticated Chrome route returned a service
 error on the source. These are indeterminate results, not negatives, and remain
@@ -549,7 +550,11 @@ and `.mp3` delivery, stereo, 31-second segmented `whole_segments` verification,
 36-frame `VideoSeal 1.0` via `auto` -> `vae` at `512x288`, `PSNR 32.46 dB`,
 `SSIM 0.9701`; and unified 4-layer `video_all_4layer` cleaning TC260 `AIGC`
 metadata, visible Kling corner mark, `VideoSeal 1.0` 256-bit pixel mark, and
-`AudioSeal` AAC audio in one pipeline).
+`AudioSeal` AAC audio in one pipeline). In addition, `--provider-matrix` runs
+`run_provider_mode_matrix` across three delivery modes (`video_and_audio`,
+`video_only`, and `audio_only`) over both intact-metadata (`auto`) and
+metadata-stripped (`--profile` / `--vendor`) real provider carriers, all nine
+audio output formats, and clean byte-identical controls.
 
 ### Google Gemini SynthID audio and native-resolution video oracle tranches (2026-11-14 to 2026-11-16)
 
@@ -574,8 +579,7 @@ multi-window and full-audiovisual evaluation on `google-gemini-omni-flash-api`
   `descript/dac_44khz@c1bc521685adf9cfe247bc39a5ca58917eda1ac4`, raw M/S stereo
   with stem RMS preservation) returned explicit `not_detected` verdicts across
   all **4/4** source-positive native audio tracks (`veo-flow` bitexact WAV,
-  192 kbps AAC-decoded WAV, and muxed MP4; `veo-lite`; `spaces-01` after quota
-  reset; and held-out `google-gemini-omni-flash-api`, whose matched source WAV
+  192 kbps AAC-decoded WAV, and muxed MP4; `veo-lite`; `spaces-01`; and held-out `google-gemini-omni-flash-api`, whose matched source WAV
   control returned `detected`) while preserving full `22.05 kHz` stereo bandwidth.
   On held-out `veo-3-1` isolated audio WAVs, Gemini returned a generic Google-AI
   origin sentence on the source WAV and stalled in `Connecting toVerify AI` on

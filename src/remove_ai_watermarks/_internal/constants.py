@@ -13,6 +13,7 @@ AudioMethod = Literal["auto", "spectral", "encodec", "combined", "dac", "snac"]
 AudioVendor = Literal[
     "auto",
     "google",
+    "producer",
     "elevenlabs",
     "suno",
     "udio",
@@ -22,6 +23,12 @@ AudioVendor = Literal[
     "resemble",
     "microsoft",
     "mirelo",
+    "inworld",
+    "bytedance",
+    "amazon",
+    "xai",
+    "alibaba",
+    "minimax",
 ]
 AUDIO_VENDORS: tuple[AudioVendor, ...] = get_args(AudioVendor)
 AUDIO_SCHEMES: tuple[AudioScheme, ...] = (
@@ -95,6 +102,7 @@ VIDEO_VISIBLE_MARKS: tuple[str, ...] = (
     "sync_labs",
     "tiktok_ai",
     "runway",
+    "higgsfield",
     "generic_ai_label",
     "kling",
 )
@@ -183,6 +191,18 @@ def _vendor(
     )
 
 
+GOOGLE_FLOW_MUSIC_PLATFORM = "Google Flow Music"
+
+
+def watermark_platform_text(platform: str | None) -> str:
+    """Lowercased platform label for watermark inference; empty when it implies no mark.
+
+    Google Flow Music names Google as its vendor, but a music product is no evidence
+    of a Gemini sparkle or of video SynthID.
+    """
+    return "" if platform is None or platform == GOOGLE_FLOW_MUSIC_PLATFORM else platform.lower()
+
+
 # Order is product priority when a manifest mentions more than one organization.
 C2PA_AI_VENDORS: tuple[C2paAiVendor, ...] = (
     _vendor(b"Microsoft", "Microsoft", "Microsoft (Copilot / Designer)", "Microsoft"),
@@ -227,8 +247,8 @@ C2PA_AI_VENDORS: tuple[C2paAiVendor, ...] = (
     _vendor(b"Eleven Labs", "ElevenLabs", "ElevenLabs", "ElevenLabs"),
     # fal signs as "fal - Features & Labels Inc." (common name "fal.ai"); "fal-ai" is
     # its claim-generator and software-agent prefix, which only the byte fallback reads.
-    _vendor(b"Features & Labels", "fal.ai", "fal.ai", "fal.ai", asserts_ai=True),
-    _vendor(b"fal-ai", "fal.ai", "fal.ai", "fal.ai", asserts_ai=True),
+    _vendor(b"Features & Labels", "fal.ai", "fal", "fal.ai", asserts_ai=True),
+    _vendor(b"fal-ai", "fal.ai", "fal", "fal.ai", asserts_ai=True),
     _vendor(b"Bria", "Bria Artificial Intelligence", "Bria AI", "Bria", asserts_ai=True),
     # Ideogram signs its downloads' Content Credentials with "Ideogram, Inc"; the
     # issuer token is the org prefix (same substring-match class as "Bria" in
@@ -236,12 +256,15 @@ C2PA_AI_VENDORS: tuple[C2paAiVendor, ...] = (
     # uploads 2026-08-08 that identify reported as unknown-signer C2PA.
     _vendor(b"Ideogram", "Ideogram", "Ideogram", "Ideogram", asserts_ai=True),
     _vendor(b"xAI Grok Imagine", "xAI Grok Imagine", "xAI Grok Imagine", "xAI", asserts_ai=True),
-    _vendor(b"Producer.ai", "Producer.ai", "Producer.ai", "Producer.ai", asserts_ai=True),
-    _vendor(b"Synchronicity Labs", "Sync Labs", "Sync Labs", "Sync Labs", asserts_ai=True),
+    # The signer keeps its original name; the product is now Google Flow Music.
+    _vendor(b"Producer.ai", "Producer.ai", GOOGLE_FLOW_MUSIC_PLATFORM, "Producer.ai", asserts_ai=True),
+    _vendor(b"Synchronicity Labs", "Sync Labs", "sync. labs", "Sync Labs", asserts_ai=True),
     _vendor(b"PixVerse", "PixVerse", "PixVerse", "PixVerse", asserts_ai=True),
     _vendor(b"Suno Inc", "Suno", "Suno", "Suno", asserts_ai=True),
     _vendor(b"Udio", "Udio", "Udio", "Udio", asserts_ai=True),
-    _vendor(b"pixelbin.io", "PixelBin.io", "PixelBin.io", "PixelBin.io"),
+    _vendor(b"Mirelo", "Mirelo AI", "Mirelo", "Mirelo", asserts_ai=True),
+    _vendor(b"Inworld", "Inworld AI", "Inworld AI", "Inworld AI", asserts_ai=True),
+    _vendor(b"pixelbin.io", "PixelBin.io", "Pixelbin", "PixelBin.io"),
     # This signature names only SPRING's legal entity, not a product. Preserve
     # that signer identity without guessing which product produced a file.
     _vendor(b"SPRING (SG) PTE. LTD.", "SPRING (SG) PTE. LTD.", "SPRING (SG) PTE. LTD.", "SPRING"),
@@ -312,6 +335,7 @@ C2PA_AI_VENDORS: tuple[C2paAiVendor, ...] = (
     _vendor(b"AUTOENHANCE.AI", "Autoenhance.ai", "Autoenhance.ai", "Autoenhance.ai"),
     _vendor(b"vivo Mobile Communication", "vivo", "vivo", "vivo"),
     _vendor(b"Pixelcut", "Pixelcut", "Pixelcut", "Pixelcut"),
+    _vendor(b"Meta Platforms", "Meta Platforms", "Meta AI", "Meta Platforms"),
     _vendor(b"Truepic", "Truepic", None, None),
 )
 
@@ -348,11 +372,36 @@ C2PA_CLAIM_GENERATOR_PLATFORMS: tuple[tuple[str, str], ...] = (
     ("adobe_firefly", "Adobe Firefly"),
     ("firefly", "Adobe Firefly"),
     ("dreamina", "ByteDance Dreamina"),
-    ("pippit", "ByteDance Pippit AI"),
+    ("pippit", "ByteDance Pippit"),
     ("dola", "ByteDance Dola"),
-    ("sync labs", "Sync Labs"),
-    ("pixelbin.io", "PixelBin.io"),
+    ("sync labs", "sync. labs"),
+    ("pixelbin.io", "Pixelbin"),
+    ("higgsfield intone", "Higgsfield AI"),
     ("higgsfield ai", "Higgsfield AI"),
+    ("intone", "Higgsfield AI"),
+    ("genjutsu", "Higgsfield AI"),
+    ("producer_ai", GOOGLE_FLOW_MUSIC_PLATFORM),
+    ("mirelo", "Mirelo"),
+    ("inworld ai", "Inworld AI"),
+    ("inworld", "Inworld AI"),
+    ("meta_ai", "Meta AI"),
+    ("meta ai", "Meta AI"),
+    ("seed audio", "ByteDance Seed Audio"),
+    ("seed-tts", "ByteDance Seed Audio"),
+    ("vibevoice", "Microsoft VibeVoice"),
+    ("vibe voice", "Microsoft VibeVoice"),
+    ("cosyvoice", "Alibaba Qwen"),
+    ("cozyvoice", "Alibaba Qwen"),
+    ("qwen audio", "Alibaba Qwen"),
+    ("qwen-tts", "Alibaba Qwen"),
+    ("nova sonic", "Amazon Bedrock (Nova)"),
+    ("sonilo", "Sonilo"),
+    ("flux.3", "Black Forest Labs (FLUX)"),
+    ("flux 3", "Black Forest Labs (FLUX)"),
+    ("flux.2", "Black Forest Labs (FLUX)"),
+    ("flux.1", "Black Forest Labs (FLUX)"),
+    ("happy horse", "Alibaba Tongyi (Wan, HappyHorse)"),
+    ("happyhorse", "Alibaba Tongyi (Wan, HappyHorse)"),
     ("recraft.ai", "Recraft"),
     ("topaz labs image api", "Topaz Labs"),
     ("tiktok ad creative toolbox", "TikTok Ad Creative Toolbox"),
@@ -378,6 +427,20 @@ C2PA_AI_TOOLS = {
         ("Dreamina", "Dreamina"),
         ("Pippit", "Pippit"),
         ("Dola", "Dola"),
+        ("FLUX.3", "FLUX.3"),
+        ("FLUX 3", "FLUX.3"),
+        ("FLUX.2", "FLUX.2"),
+        ("FLUX.1", "FLUX.1"),
+        ("Intone", "Higgsfield Intone"),
+        ("Genjutsu", "Higgsfield Genjutsu"),
+        ("HappyHorse", "HappyHorse"),
+        ("Happy Horse", "HappyHorse"),
+        ("Seed Audio", "Seed Audio"),
+        ("VibeVoice", "VibeVoice"),
+        ("CosyVoice", "CosyVoice"),
+        ("Nova Sonic", "Nova Sonic"),
+        ("Inworld", "Inworld TTS"),
+        ("Mirelo", "Mirelo SFX"),
         ("TIKTOK AD Creative Toolbox", "TikTok Ad Creative Toolbox"),
     )
 }
