@@ -1037,6 +1037,16 @@ corpus), and `_JIMENG_PILL_WEAK_CONFIDENCE` / `_JIMENG_PILL_STRONG_CONFIDENCE`
 (`0.275` / `0.295`, vs `0.2704` max negative) keep `jimeng_pill` co-detected
 alongside `jimeng` after `yuv420p` chroma subsampling.
 
+CapCut portrait exports can render a standalone translucent `Ai` sparkle in
+the same corner. `detect_jimeng_pill_frame` tries the compact suffix of the
+existing CapCut template when a verified ByteDance C2PA claim names CapCut.
+It matches a high-pass tile at the short-side-relative anchor and uses the
+existing recurring-frame policy before selecting the region. The small variant
+uses a dilated glyph mask, while the wider Jimeng pill keeps its rectangle.
+A verified CapCut claim with a recurring pill also selects the existing
+Seedance pixel profile when the invisible stage is enabled, including exports
+whose credential omits the AI source type.
+
 TC260 producer identities live in
 [`_internal/tc260_producers.py`](../src/remove_ai_watermarks/_internal/tc260_producers.py).
 Each `TC260_PRODUCERS` row records measured bare names/USCCs, the normalized
@@ -1312,6 +1322,27 @@ verdict. An unknown claim generator falls back to issuer attribution. An unmappe
 issuer org reads as unknown-signer C2PA with no platform; that is how Ideogram was
 surfaced (4 private-corpus files signed "Ideogram, Inc", 2026-08-08) before its
 vendor row was added on 2026-08-27.
+
+Services that re-sign other vendors' model output (Picsart, Magnific, Perfect
+Corp., Lumo) are registered with `generator_names_platform=False`. Magnific, for
+example, signs edits made with Imagen, GPT Image or Seedream, and its manifest
+chain can still carry the Google or OpenAI signature. Their name in a claim
+generator therefore does not name the platform. They are listed last among the
+named platforms, so the issuer fallback keeps a model vendor in the chain,
+together with the SynthID evidence that vendor carries. The service is named only
+when no model vendor signed the file. ScaleUp's Nova app is registered the same
+way, because its claim generator "Nova" would also name Amazon Nova.
+
+The issuer fallback reads only the signers of manifests that declare the AI step
+themselves, through a trained-model digital source type, an AI disclosure, or an
+identity-AI signer. `_structured_manifest_fields` records them as `ai_issuer` when
+they are a strict subset of the chain's signers. Without it, a Magnific Seedream
+edit of an Adobe Lightroom Classic export read as Adobe Firefly, because Adobe
+precedes Magnific in the registry and its Lightroom manifest declares no AI.
+`get_ai_metadata` reports the field, and `generating_issuer` hands it to the
+container platform and to the video vendor checks: a Microsoft editor manifest
+over a Gemini clip neither confirms a Microsoft mark nor stops Google's manifest
+from vetoing a Sora mark.
 
 ### Metadata scanning and stripping
 
@@ -2413,6 +2444,15 @@ be represented by the shared base:
 - [`higgsfield_engine.py`](../src/remove_ai_watermarks/higgsfield_engine.py)
 - [`capcut_engine.py`](../src/remove_ai_watermarks/capcut_engine.py)
 - [`jianying_engine.py`](../src/remove_ai_watermarks/jianying_engine.py)
+- [`meta_ai_engine.py`](../src/remove_ai_watermarks/meta_ai_engine.py)
+
+[`_frame_mark_engine.py`](../src/remove_ai_watermarks/_frame_mark_engine.py)
+adapts a video per-frame detector to the same interface for a still image: it
+gates the single-frame score with a stricter cut than the video weak floor and
+fills the detector's region. [`dreamina_engine.py`](../src/remove_ai_watermarks/dreamina_engine.py)
+and [`tiktok_ai_engine.py`](../src/remove_ai_watermarks/tiktok_ai_engine.py)
+use it; both are ByteDance products outside `_PILL_COMPANION_PRODUCTS`, so they
+join `_pill_suppressors()`.
 
 Qwen is the one image registry row that currently covers two layout families.
 The shared text engine handles `千问AI生成`; `QwenEngine` also scans a square
@@ -2532,6 +2572,10 @@ detector's solid template cannot see such outlines, so
 `tests/test_doubao_engine.py` measures them directly. Doubao tests for its dark
 border stroke around the compact 1-pixel footprint, then grows that footprint to
 the halo radius by dilation, so the margin cannot hide the stroke it looks for.
+It also tests the mirror case, a light glow on a dark corner, and grows that
+footprint by 0.15 of the glyph height, which leaves no glow pixel unmasked. Left
+outside the mask, the glow made LaMa, MI-GAN and cv2 paint a bright ghost of the
+label.
 Across the visible fixture gallery the halo changed only the Doubao, Kling, Samsung, and generic-label footprints; the
 Samsung example lost a faint ghost of its caption, and no output got worse.
 
@@ -2807,7 +2851,7 @@ controls (0/1,558 false fires at every shipped gate):
   (0.619 2D detail; post-cv2 0.144) vs 0.299 on tracked fixtures and 0.403 raw /
   0.053 2D detail on the top letterbox control. Because international CapCut
   exports do not carry the Chinese top-left `AI生成` pill, `capcut` joins
-  `{"capcut", "dola", "doubao"}` in `_pill_suppressors()`.
+  `{"capcut", "dola", "doubao", "dreamina", "tiktok_ai"}` in `_pill_suppressors()`.
 - `jianying_engine.py` (`br`, `contrast`, `scale_basis="short"`, gate `0.46`):
   ByteDance's China CapCut (`剪映AI`, `0.107 * short` across portrait and
   landscape). Confirmed carriers score 0.581-0.583 NCC (0.510 2D detail;
