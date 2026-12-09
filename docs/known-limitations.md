@@ -91,8 +91,8 @@ Known examples:
 - Samsung detection is calibrated for the Italian
   `Contenuti generati dall'AI`, Korean `AI로 생성한 콘텐츠`, Russian
   `Содержимое, сгенерированное ИИ`, English `AI-generated content`, Spanish
-  `Contenido generado por IA`, and French `Contenu généré par l'IA` text
-  variants.
+  `Contenido generado por IA`, French `Contenu généré par l'IA`, and
+  Japanese `AIで生成されたコンテンツ` text variants.
 - The Jimeng top-left pill has a weak visual detector and is intentionally
   subject to additional product and background checks.
 - The compact LiblibAI top-left pill is generic on its own. Automatic removal
@@ -110,7 +110,14 @@ Known examples:
   (`visible`, `all`, `batch`) drop a sparkle when trusted provenance names
   another AI vendor, for example a valid non-Google C2PA claim or a registered
   TC260 producer (and `identify` records a caveat). Without trusted provenance
-  or on bare array inputs, the false positive stays in both paths.
+  or on bare array inputs, the false positive stays in both paths. Google
+  metadata does not lower the gate either, so a faint or moved sparkle under
+  the strict gate (0.5) stays in the image; on the 2026-12-08 corpus replay that
+  gate band held a real sparkle in 1 of 11 Google-metadata images.
+- The Dola detector's glyph-detail check rejects most bold Latin text in the
+  bottom-right corner, but text whose strokes resemble `Dola AI` closely enough
+  still passes it. On the 2026-12-09 corpus replay one such caption remained
+  among 151 Dola detections.
 
 Use `erase --region` when you can see and select an unsupported or missed mark.
 

@@ -4,7 +4,8 @@ Samsung's on-device Generative AI photo edits burn a visible localized wordmark
 into the bottom-LEFT corner (calibrated here for Italian ``✦ Contenuti generati
 dall'AI``, Korean ``✦ AI로 생성한 콘텐츠``, Russian ``✦ Содержимое,
 сгенерированное ИИ``, English ``✦ AI-generated content``, Spanish ``✦ Contenido
-generado por IA``, and French ``✦ Contenu généré par l'IA``; other locales are
+generado por IA``, French ``✦ Contenu généré par l'IA``, and Japanese
+``✦ AIで生成されたコンテンツ``; other locales are
 not yet detected, though the fill mask itself is locale-agnostic).
 It is a faint, near-white semi-transparent overlay, the same overlay class as the
 Doubao/Jimeng marks but bottom-left.
@@ -105,6 +106,10 @@ _CONFIG = TextMarkConfig(
     detect_frontend="tophat",
     ladder=(1.0,),
     provenance_ncc_factor=PROVENANCE_NCC_FACTOR,
+    # Every variant inherits this floor. A Fraktur document caption (0.51) and a
+    # 275-pixel striped thumbnail (0.65) cleared their NCC gates with glyph detail
+    # 0.08, while the real corpus labels scored 0.23-0.62.
+    min_glyph_detail_ncc=0.15,
     alpha_width_frac=_ALPHA_WIDTH_FRAC,
     alpha_height_frac=_ALPHA_HEIGHT_FRAC,
     min_gw=16,
@@ -151,6 +156,12 @@ class _RussianSamsungEngine(BoxTextMarkEngine):
     _BOX_PAD_LEFT_HEIGHT = 1.5
     _BOX_PAD_Y = 2
     _BOX_DEFAULT_DILATE = 2
+
+    def _glyph_detail_ok(self, scan: TextMarkScan) -> bool:
+        # This pass matches a horizontal stroke-gradient map, not the glyph silhouette
+        # the shared glyph-detail floor compares against (a real outlined label scores
+        # about 0), so the floor does not apply to it.
+        return True
 
     def _dx_template(self) -> NDArray[Any] | None:
         asset = self.config.asset_name
@@ -269,6 +280,33 @@ _LATIN_SHORT_CONFIG = replace(
 )
 
 
+# Shared shape of the short-side top-hat passes (see SamsungEngine). They reuse the
+# Korean variant's box footprint, whose left pad covers the sparkle icon.
+_TOPHAT_SHORT: dict[str, Any] = {
+    "width_frac": 0.50,
+    "height_frac": 0.08,
+    "ladder": (0.92, 0.96, 1.0, 1.04, 1.08),
+    "max_saturation": 255,
+    "detect_frontend": "tophat",
+    "provenance_ncc_factor": 1.0,
+}
+# Japanese ``AIで生成されたコンテンツ``, font-rendered (Hiragino Kaku Gothic W4) because
+# no flat capture exists. Its one corpus carrier scores 0.58 at 0.30 of the short side
+# and 3,000 corpus controls stay at or below 0.38.
+_JA_WIDTH_FRAC = 0.30
+# Spanish ``Contenido generado por IA`` glyph geometry, shared by its two layouts.
+_ES_ASSET = "samsung_es_alpha.png"
+_ES_WIDTH_FRAC = 0.310
+_ES_HEIGHT_FRAC = 0.310 * 46 / 591
+_JA_GATE = 0.48
+
+# Spanish ``Contenido generado por IA`` on large portrait photos scales with the short
+# side, like the Russian and English labels below. Its two corpus carriers score 0.48
+# and 0.61 on the short-side pass (0.24 and 0.32 on the width-sized one), and 3,000
+# corpus controls stay at or below 0.43.
+_ES_SHORT_GATE = 0.47
+
+
 class SamsungEngine(TextMarkVariantsMixin):
     """Detect/localize the visible Samsung Galaxy AI text mark (locate -> mask; mask feeds the fill)."""
 
@@ -321,10 +359,10 @@ class SamsungEngine(TextMarkVariantsMixin):
             _RussianSamsungEngine(
                 replace(
                     _LATIN_SHORT_CONFIG,
-                    asset_name="samsung_es_alpha.png",
+                    asset_name=_ES_ASSET,
                     width_frac=0.380,
-                    alpha_width_frac=0.310,
-                    alpha_height_frac=0.310 * 46 / 591,
+                    alpha_width_frac=_ES_WIDTH_FRAC,
+                    alpha_height_frac=_ES_HEIGHT_FRAC,
                     detect_ncc_threshold=0.35,
                     provenance_ncc_factor=0.31 / 0.35,
                 )
@@ -338,6 +376,57 @@ class SamsungEngine(TextMarkVariantsMixin):
                     alpha_height_frac=0.2687 * 55 / 593,
                     detect_ncc_threshold=0.38,
                     provenance_ncc_factor=1.0,
+                )
+            ),
+            # Short-side top-hat passes. On a wide 4788x2502 night street the Russian
+            # label scales with the short side, which the width-sized variant above
+            # cannot reach (0.23); here it scores 0.81. The English label on dark paving
+            # scores 0.56 here against 0.34 above. On 3,000 corpus controls the
+            # strongest non-label corner reached 0.454 (Russian) and 0.457 (English,
+            # a court line), so the gates sit at 0.55 and 0.52, and metadata does not
+            # relax them.
+            _KoreanSamsungEngine(
+                replace(
+                    _LATIN_SHORT_CONFIG,
+                    name="Samsung Galaxy AI (ru, short-side top-hat)",
+                    asset_name="samsung_ru_alpha.png",
+                    alpha_width_frac=0.412,
+                    alpha_height_frac=0.024,
+                    **_TOPHAT_SHORT,
+                    detect_ncc_threshold=0.55,
+                )
+            ),
+            _KoreanSamsungEngine(
+                replace(
+                    _LATIN_SHORT_CONFIG,
+                    name="Samsung Galaxy AI (en, short-side top-hat)",
+                    asset_name="samsung_en_alpha.png",
+                    alpha_width_frac=0.2345,
+                    alpha_height_frac=0.2345 * 58 / 598,
+                    **_TOPHAT_SHORT,
+                    detect_ncc_threshold=0.52,
+                )
+            ),
+            _KoreanSamsungEngine(
+                replace(
+                    _LATIN_SHORT_CONFIG,
+                    name="Samsung Galaxy AI (es, short-side top-hat)",
+                    asset_name=_ES_ASSET,
+                    alpha_width_frac=_ES_WIDTH_FRAC,
+                    alpha_height_frac=_ES_HEIGHT_FRAC,
+                    **_TOPHAT_SHORT,
+                    detect_ncc_threshold=_ES_SHORT_GATE,
+                )
+            ),
+            _KoreanSamsungEngine(
+                replace(
+                    _LATIN_SHORT_CONFIG,
+                    name="Samsung Galaxy AI (ja, short-side top-hat)",
+                    asset_name="samsung_ja_alpha.png",
+                    alpha_width_frac=_JA_WIDTH_FRAC,
+                    alpha_height_frac=_JA_WIDTH_FRAC * 34 / 342,
+                    **_TOPHAT_SHORT,
+                    detect_ncc_threshold=_JA_GATE,
                 )
             ),
         )
