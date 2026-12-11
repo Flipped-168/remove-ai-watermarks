@@ -2279,10 +2279,10 @@ def _video_profile_label(profile: str) -> str:
         "seedance": "the Seedance profile",
         "seedance-experimental": "the Seedance profile",
         SEEDANCE_EXPERIMENTAL_PROFILE: "the Seedance profile",
-        "wan21-synthid": "the CUDA 3D Wan 2.1 SynthID profile",
-        "wan21-synthid-experimental": "the CUDA 3D Wan 2.1 SynthID profile",
-        "wan21-seedance": "the CUDA 3D Wan 2.1 Seedance profile",
-        "wan21-seedance-experimental": "the CUDA 3D Wan 2.1 Seedance profile",
+        "wan21-synthid": "the 3D Wan 2.1 SynthID profile",
+        "wan21-synthid-experimental": "the 3D Wan 2.1 SynthID profile",
+        "wan21-seedance": "the 3D Wan 2.1 Seedance profile",
+        "wan21-seedance-experimental": "the 3D Wan 2.1 Seedance profile",
     }
     return labels.get(profile, "the calibrated SynthID-removal profile")
 
@@ -2947,7 +2947,7 @@ def _text_rewrite_options(
     api_timeout: float | None = None,
     verifier_model: str | None = None,
 ) -> _TextRewriteOptions:
-    from remove_ai_watermarks.text import DEFAULT_TEXT_REWRITER_MODEL, verify_text_rewrite_facts
+    from remove_ai_watermarks.text import default_text_rewriter_model, verify_text_rewrite_facts
 
     if backend != "api":
         if api_url is not None:
@@ -3019,7 +3019,7 @@ def _text_rewrite_options(
             "seed": seed,
             "allow_partial": allow_partial,
             "rewriter_backend": backend,
-            "rewriter_model": DEFAULT_TEXT_REWRITER_MODEL if model is None else model,
+            "rewriter_model": default_text_rewriter_model(backend) if model is None else model,
         }
     if not model or not model.strip():
         raise click.UsageError("--rewriter-backend ollama requires an explicit --rewriter-model")

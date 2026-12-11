@@ -90,14 +90,19 @@ fan-out. They are published automatically together with
 `.github/workflows/publish-source-classify-hf.yml` whenever a push to `main`
 changes `docs/source-classify-hf/**` or the publisher workflow/scripts (and on
 manual `workflow_dispatch`). The workflow downloads the derivative
-`multi-provider-source-v10.npz` artifact (from `wiltodelta/raiw-source-classify`
+`multi-provider-source-v11.npz` artifact (from `wiltodelta/raiw-source-classify`
 GitHub Releases, a freeze tag in this repository, or Hugging Face Hub), verifies
 its SHA-256, uploads that file plus the tracked `README.md`, `metrics.json`,
-`website-content.json`, `infer.py`, `benchmark.py`, and `demo.ipynb` under
+`website-content.json`, `infer.py`, `benchmark.py`, `demo.ipynb`, and the
+`transformers` `trust_remote_code` wrapper files
+(`configuration_raiw_source_classify.py`,
+`image_processing_raiw_source_classify.py`,
+`modeling_raiw_source_classify.py`, `preprocessor_config.json`) under
 `docs/source-classify-hf/` and a synthesized `config.json` to Hugging Face
 (while deleting retired Hub model repositories), pushes the standalone GitHub
 repository tree (including the auto-synced `raiw_source_classify` Python
-package, `Dockerfile`, `.github/workflows/docker.yml` for GHCR, and
+package, `Dockerfile`, Replicate `cog.yaml` + `predict.py`,
+`.github/workflows/docker.yml` for GHCR, and
 `.github/workflows/pypi.yml` for PyPI Trusted Publishing) to
 `wiltodelta/raiw-source-classify` over SSH using the
 repository-scoped deploy key `RAIW_SOURCE_CLASSIFY_DEPLOY_KEY` (which in turn
@@ -129,7 +134,7 @@ installed clients. The private corpus, catalog, paths, hashes, embeddings, and
 feature caches are outside this flow.
 
 Prefer publishing frozen `.npz` releases directly on
-`wiltodelta/raiw-source-classify` (`v8`, `v9`, `v10`, ...); if a model-freeze release
+`wiltodelta/raiw-source-classify` (`v8`, `v9`, `v10`, `v11`, ...); if a model-freeze release
 is still created in `remove-ai-watermarks`, mark it as a pre-release so a model
 artifact cannot replace the latest package release in GitHub's release UI.
 Package publication and distribution jobs run only for
