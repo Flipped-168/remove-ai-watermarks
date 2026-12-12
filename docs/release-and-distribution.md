@@ -92,14 +92,15 @@ changes `docs/source-classify-hf/**` or the publisher workflow/scripts (and on
 manual `workflow_dispatch`). The workflow downloads the derivative
 `multi-provider-source-v11.npz` artifact (from `wiltodelta/raiw-source-classify`
 GitHub Releases, a freeze tag in this repository, or Hugging Face Hub), verifies
-its SHA-256, uploads that file plus the tracked `README.md`, `metrics.json`,
+its SHA-256, uploads that file plus the tracked `README.md`, `benchmark-card.png`, `metrics.json`,
 `website-content.json`, `infer.py`, `benchmark.py`, `demo.ipynb`, and the
 `transformers` `trust_remote_code` wrapper files
 (`configuration_raiw_source_classify.py`,
 `image_processing_raiw_source_classify.py`,
 `modeling_raiw_source_classify.py`, `preprocessor_config.json`) under
 `docs/source-classify-hf/` and a synthesized `config.json` to Hugging Face
-(while deleting retired Hub model repositories), pushes the standalone GitHub
+(`wiltodelta/raiw-source-classify` and its exact-match search alias
+`wiltodelta/ai-image-detector`, while deleting retired Hub model repositories), pushes the standalone GitHub
 repository tree (including the auto-synced `raiw_source_classify` Python
 package, `Dockerfile`, Replicate `cog.yaml` + `predict.py`,
 `.github/workflows/docker.yml` for GHCR, and
@@ -115,8 +116,8 @@ live GitHub commit and release digest, and then runs
 `recompute_leaderboard=true`), synchronize
 `docs/ai-image-detector-leaderboard/` onto the Hugging Face Space
 `wiltodelta/ai-image-detector-leaderboard`, synchronizes the standalone CPU
-Gradio demo under `docs/source-classify-space/` onto Hugging Face Space
-`wiltodelta/raiw-source-classify`, and write an external arena and
+Gradio demo under `docs/source-classify-space/` onto Hugging Face Spaces
+`wiltodelta/raiw-source-classify` and `wiltodelta/ai-image-detector`, and write an external arena and
 baseline-drift status table (covering the Space, the Hugging Face blog report,
 `aidetectarena.com`, `DFBench/Leaderboard-Image-2025`, and the pinned Hub
 baseline revisions) to the workflow summary. Victor's personal website

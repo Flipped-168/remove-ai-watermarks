@@ -28,11 +28,51 @@ tags:
   - firefly
   - seedream
   - grok
+model-index:
+  - name: wiltodelta/raiw-source-classify
+    results:
+      - task:
+          type: image-classification
+          name: AI Image Detection
+        dataset:
+          name: Open 578-Image Multi-Regime AI Detector Benchmark (200 non-AI traps + 378 AI)
+          type: raiw-open-578
+        metrics:
+          - name: Non-AI False Positive Rate (200 traps)
+            type: fpr
+            value: 0.0
+          - name: Precision
+            type: precision
+            value: 100.0
+          - name: Overall AI Recall (378)
+            type: recall
+            value: 86.2
+          - name: Native AI Recall (125)
+            type: recall
+            value: 95.2
+          - name: Transcoded Arena AI Recall (253)
+            type: recall
+            value: 81.8
+      - task:
+          type: image-classification
+          name: Open-Set AI Image Detection (Sealed Test)
+        dataset:
+          name: Sealed Locked Test (4,421 parents)
+          type: raiw-locked-test
+        metrics:
+          - name: ROC-AUC (Native)
+            type: roc_auc
+            value: 0.9996
+          - name: Native Synthetic Recall
+            type: recall
+            value: 97.25
 ---
 
 # RAIW multi-provider source-pipeline classifier (`multi-provider-source-v11`)
 
-This repository contains the unified (`61.38 MB`), CPU-only, pickle-free (`allow_pickle=False`) multimodal weights for the abstaining [`remove-ai-watermarks`](https://github.com/wiltodelta/remove-ai-watermarks) pixel source-pipeline and synthetic-image classifier across **10 AI provider families** (`openai`, `google`, `bytedance`, `flux`, `stable_diffusion`, `meta`, `midjourney`, `ideogram`, `firefly`, `xai`) plus `unknown`, with Stage-2 model/export version attribution (`version_subfamily`) and calibrated binary synthetic detection (`synthetic_detected`, `synthetic_probability`) under foreign resize, social recompression, localized inpainting, and container transcoding.
+This repository contains the unified (`61.38 MB`), CPU-only, Apache-2.0, pickle-free (`allow_pickle=False`) **AI image detector** and open-set **10-provider source-pipeline classifier** (`openai`, `google`, `bytedance`, `flux`, `stable_diffusion`, `meta`, `midjourney`, `ideogram`, `firefly`, `xai` plus `unknown`, also mirrored at [`wiltodelta/ai-image-detector`](https://huggingface.co/wiltodelta/ai-image-detector)). It combines a `512-d` unresampled pixel-forensics branch with a dual-branch ONNX `ViT-S/16@384` for Stage-2 model/export version attribution (`version_subfamily`) and calibrated binary synthetic detection (`synthetic_detected`, `synthetic_probability`) under foreign resize, social recompression, localized inpainting, and container transcoding.
+
+![20-detector AI image detector benchmark card](benchmark-card.png)
 
 This model is **not a SynthID detector** and does not decode or verify any cryptographic or invisible watermark payload (`watermark_truth="unknown"`). Its labels describe complete generation and export pixel pipelines, so renderer, geometry, encoding, post-processing, and watermark state may be confounded. `unknown` does not mean that SynthID is absent, and a provider label does not prove that SynthID is present.
 
@@ -74,11 +114,15 @@ print(res.label, res.version_subfamily, res.synthetic_detected, round(res.synthe
 # e.g. 'unknown' None False 0.0084                 (camera photo, UI screenshot, diagram, or scanned document)
 ```
 
-Or via the standalone CLI:
+Or via the standalone CLI (single file, recursive dataset scan, or spatial `24x24` heatmap):
 
 ```bash
 raiw-source-classify image.jpg --json
+raiw-source-classify image.jpg --json --heatmap
+raiw-source-classify scan ./dataset --recursive --workers 4 --out report.jsonl
 ```
+
+For dataset filtering in Python (`SourceClassifier.classify_batch`), see `examples/filter_hf_dataset.py` (Hugging Face `datasets`) and `examples/fiftyone_tagger.py` (FiftyOne with `suspicious_regions` boxes).
 
 ### 2. Hugging Face `transformers` pipeline (`trust_remote_code=True`)
 
@@ -101,8 +145,8 @@ The custom `RaiwSourceClassifyImageProcessor` passes native unresampled RGB pixe
 ```bash
 docker run -p 8000:8000 ghcr.io/wiltodelta/raiw-source-classify:latest
 curl -X POST -F "file=@image.jpg" http://localhost:8000/classify
-# or raw binary body:
-curl -X POST --data-binary @image.jpg http://localhost:8000/classify
+# add ?heatmap=true for 24x24 spatial patch_heatmap + suspicious_regions:
+curl -X POST --data-binary @image.jpg "http://localhost:8000/classify?heatmap=true"
 ```
 
 ### 4. Via `remove-ai-watermarks` or zero-setup `uv run`
