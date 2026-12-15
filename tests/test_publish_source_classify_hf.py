@@ -768,3 +768,52 @@ def test_staged_github_repo_includes_valid_replicate_cog_files(tmp_path: Path) -
     predictor_cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Predictor")
     methods = {node.name for node in predictor_cls.body if isinstance(node, ast.FunctionDef)}
     assert {"setup", "predict"} <= methods
+
+
+def test_source_classify_release_surfaces_stay_aligned_with_standalone_version() -> None:
+    import tomllib
+
+    import yaml
+
+    pyproject = tomllib.loads((publish.GITHUB_TEMPLATE_DIR / "pyproject.toml").read_text(encoding="utf-8"))
+    version = str(pyproject["project"]["version"])
+    space_reqs = (publish.REPO_ROOT / "docs" / "source-classify-space" / "requirements.txt").read_text(encoding="utf-8")
+    assert f"raiw-source-classify>={version}" in space_reqs
+
+    init_src = (publish.GITHUB_TEMPLATE_DIR / "raiw_source_classify" / "__init__.py").read_text(encoding="utf-8")
+    assert '_package_version("raiw-source-classify")' in init_src
+    assert f'__version__ = "{version}"' in init_src
+
+    for drift_path in (
+        publish.CARD_DIR / "demo.ipynb",
+        publish.REPO_ROOT / "docs" / "source-classify-space" / "README.md",
+        publish.REPO_ROOT / "docs" / "source-classify-space" / "app.py",
+    ):
+        text = drift_path.read_text(encoding="utf-8")
+        assert not re.search(r"multi-provider-source-v\d+", text), f"Hardcoded version tag in {drift_path}"
+        assert not re.search(r"\b\d+\.\d+\s*MB\b", text), f"Hardcoded exact MB size in {drift_path}"
+
+    for wf_name in ("pypi.yml", "replicate.yml"):
+        raw = (publish.GITHUB_TEMPLATE_DIR / wf_name).read_text(encoding="utf-8")
+        wf = yaml.safe_load(raw)
+        assert isinstance(wf, dict)
+        triggers = wf.get("on", wf.get(True))
+        assert isinstance(triggers, dict), f"{wf_name} must declare workflow triggers"
+        assert "push" in triggers, f"{wf_name} must trigger on push to main"
+        assert "main" in triggers["push"]["branches"]
+        if wf_name == "pypi.yml":
+            assert "pypi.org/pypi/raiw-source-classify/" in raw
+
+
+def test_benchmark_card_png_matches_metrics_and_leaderboard(tmp_path: Path) -> None:
+    from PIL import Image
+
+    import scripts.render_source_classify_benchmark_card as card
+
+    assert card.verify_benchmark_card() == []
+
+    stale_png = tmp_path / "stale-card.png"
+    Image.new("RGB", (16, 16), (0, 0, 0)).save(stale_png, format="PNG")
+    errors = card.verify_benchmark_card(png_path=stale_png)
+    assert any(card.PNG_META_TAG in err for err in errors)
+    assert any(card.PNG_META_CARD_DIGEST in err for err in errors)

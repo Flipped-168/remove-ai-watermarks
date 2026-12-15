@@ -1843,6 +1843,17 @@ def _has_discretionary_hyphen_context(text: str, index: int) -> bool:
     return all(ord(char) not in _ZERO_WIDTH_CODEPOINTS or char == "\u00ad" for char in neighbors)
 
 
+def _has_hyphen_word_joiner_context(text: str, index: int) -> bool:
+    """Recognize a single word joiner right after a hyphen between letters or digits."""
+    return (
+        index >= 2
+        and index + 1 < len(text)
+        and text[index - 1] in ("-", "\u2010")
+        and text[index - 2].isalnum()
+        and text[index + 1].isalnum()
+    )
+
+
 def _blocks_canonical_mark_reordering(text: str, index: int) -> bool:
     """Recognize a CGJ barrier between marks that would otherwise cross it in NFD."""
     left = index - 1
@@ -1892,7 +1903,8 @@ def _extract_and_strip_stego_codepoints(
     forms, legacy Malayalam chillus, and explicit Saurashtra conjuncts. Preserves isolated Thai word breaks
     and code-literal zero-width spaces, discretionary soft hyphens within words,
     and paired word joiners around multiplication or division between decimal
-    digits, unless a recognized zero-width payload takes precedence. Combining
+    digits, and a single word joiner after a hyphen between letters or digits,
+    unless a recognized zero-width payload takes precedence. Combining
     grapheme joiners that block canonical mark reordering are also preserved.
     """
     original_length = len(text)
@@ -1948,6 +1960,9 @@ def _extract_and_strip_stego_codepoints(
                 out.append(ch)
                 continue
             if cp == 0x00AD and preserve_contextual_controls and _has_discretionary_hyphen_context(text, idx):
+                out.append(ch)
+                continue
+            if cp == 0x2060 and preserve_contextual_controls and _has_hyphen_word_joiner_context(text, idx):
                 out.append(ch)
                 continue
             if cp in (0x202A, 0x202B, 0x202C, 0x2066, 0x2067, 0x2068, 0x2069, 0x200E, 0x200F, 0x061C):
@@ -8028,13 +8043,20 @@ def _preserves_dominant_script(source: str, candidate: str) -> bool:
 
 
 def _preserves_rewrite_extent(source: str, candidate: str) -> bool:
-    """Reject severe long-passage collapse or expansion, not subtle meaning drift."""
+    """Reject severe collapse or expansion, including hallucinated additions on short passages."""
 
     def prose_size(text: str) -> int:
         return sum(not character.isspace() for character in _PLACEHOLDER_TOKEN_RE.sub("", text))
 
     source_size = prose_size(source)
-    return source_size < 200 or 0.5 <= prose_size(candidate) / source_size <= 2.0
+    candidate_size = prose_size(candidate)
+    if source_size == 0:
+        return candidate_size == 0
+    if source_size >= 200:
+        return 0.5 <= candidate_size / source_size <= 2.0
+    max_size = max(int(source_size * 2.0), source_size + 40)
+    min_size = int(source_size * 0.45) if source_size >= 40 else 1
+    return min_size <= candidate_size <= max_size
 
 
 def _unused_span_tokens(text: str) -> Iterator[str]:
@@ -8224,6 +8246,26 @@ def _verify_native_raiw_facts(source_text: str, candidate_text: str) -> bool:
     return not src_caps or src_caps.issubset(set(_NATIVE_ALL_CAPS_RE.findall(candidate_text)))
 
 
+_MD_LINE_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?P<blockquote>[ \t]*>[ \t]?)"
+    r"|(?P<heading>[ \t]*#{1,6}[ \t]+)"
+    r"|(?P<fence>[ \t]*(?:```|~~~))"
+    r"|(?P<list>[ \t]*(?:[-+*]|\d+[.)])[ \t]+)"
+    r")",
+    re.MULTILINE,
+)
+
+
+def _markdown_line_prefix_kinds(value: str) -> set[str]:
+    return {match.lastgroup for match in _MD_LINE_PREFIX_RE.finditer(value) if match.lastgroup}
+
+
+def _preserves_markdown_line_prefixes(source: str, candidate: str) -> bool:
+    """Reject candidates that invent Markdown block prefixes (e.g. ``> ``) absent from ``source``."""
+    return _markdown_line_prefix_kinds(candidate).issubset(_markdown_line_prefix_kinds(source))
+
+
 def _guard_local_rewrite_candidate(
     passage: str,
     masked_passage: str,
@@ -8248,6 +8290,7 @@ def _guard_local_rewrite_candidate(
         decoded != passage.strip()
         and _preserves_dominant_script(passage, decoded)
         and _preserves_rewrite_extent(passage, decoded)
+        and _preserves_markdown_line_prefixes(passage, decoded)
         and facts_ok
         and _preserves_rewrite_language(masked_passage, candidate)
         and (validator is None or _passes_rewrite_validator(passage, decoded, validator))
@@ -8544,6 +8587,26 @@ def _rewrite_preserving_ws(text: str, rewriter: Callable[[str], str]) -> str:
     return lead + rewritten + trail
 
 
+def _keeps_placeholder_layout(templated: str, rewritten: str, tokens: Sequence[str]) -> bool:
+    """Require every placeholder once, in source order, still opening or closing the passage.
+
+    ``tokens`` must be ordered by first appearance in ``templated``. A locked list marker
+    that opens a passage and moves inside it garbles the line
+    ("- Bueno et al., British Journal" -> "Bueno et al., British - of Journal").
+    """
+    if not tokens:
+        return True
+    prev_pos = -1
+    for token in tokens:
+        pos = rewritten.find(token)
+        if pos <= prev_pos or rewritten.find(token, pos + len(token)) != -1:
+            return False
+        prev_pos = pos
+    return templated.startswith(tokens[0]) == rewritten.startswith(tokens[0]) and templated.endswith(
+        tokens[-1]
+    ) == rewritten.endswith(tokens[-1])
+
+
 def _rewrite_paragraph_cluster(
     cluster: Sequence[TextSpan],
     rewriter: Callable[[str], str],
@@ -8552,8 +8615,9 @@ def _rewrite_paragraph_cluster(
 
     Inline locked spans are substituted with ``[[RAIW_SPAN_k]]`` placeholders during
     paragraph-level rewriting so sentence grammar stays coherent. If the rewriter
-    drops or duplicates any placeholder, falls back to rewriting each prose span
-    individually around the locked inline spans so locked spans are 100% preserved.
+    drops, duplicates, reorders or unanchors any placeholder, falls back to rewriting
+    each prose span individually around the locked inline spans so locked spans are
+    100% preserved.
     """
     prose_indices = [i for i, span in enumerate(cluster) if not span.locked]
     if not prose_indices:
@@ -8586,7 +8650,7 @@ def _rewrite_paragraph_cluster(
     if not rewritten_core:
         raise RuntimeError("Text rewriter returned empty prose.")
 
-    if all(rewritten_core.count(token) == 1 for token, _ in placeholders):
+    if not placeholders or _keeps_placeholder_layout(core_text, rewritten_core, [token for token, _ in placeholders]):
         restored = rewritten_core
         for token, original_text in placeholders:
             restored = restored.replace(token, original_text)
@@ -8786,7 +8850,7 @@ def remove_text_invisible(
     locked_characters = 0
     rewritten_characters = 0
 
-    block_kinds = {"fenced_code", "math_block", "html_block", "markdown_structure", "whitespace"}
+    block_kinds = {"fenced_code", "math_block", "html_block", "markdown_structure", "list_marker", "whitespace"}
     merge_para_ws = rewriter is None and not allow_partial and _is_raiw_rewriter_model(resolved_model)
     pending_ws: list[TextSpan] = []
 

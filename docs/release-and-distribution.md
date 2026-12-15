@@ -90,7 +90,7 @@ fan-out. They are published automatically together with
 `.github/workflows/publish-source-classify-hf.yml` whenever a push to `main`
 changes `docs/source-classify-hf/**` or the publisher workflow/scripts (and on
 manual `workflow_dispatch`). The workflow downloads the derivative
-`multi-provider-source-v11.npz` artifact (from `wiltodelta/raiw-source-classify`
+`multi-provider-source-v12.npz` artifact (from `wiltodelta/raiw-source-classify`
 GitHub Releases, a freeze tag in this repository, or Hugging Face Hub), verifies
 its SHA-256, uploads that file plus the tracked `README.md`, `benchmark-card.png`, `metrics.json`,
 `website-content.json`, `infer.py`, `benchmark.py`, `demo.ipynb`, and the
@@ -103,8 +103,9 @@ its SHA-256, uploads that file plus the tracked `README.md`, `benchmark-card.png
 `wiltodelta/ai-image-detector`, while deleting retired Hub model repositories), pushes the standalone GitHub
 repository tree (including the auto-synced `raiw_source_classify` Python
 package, `Dockerfile`, Replicate `cog.yaml` + `predict.py`,
-`.github/workflows/docker.yml` for GHCR, and
-`.github/workflows/pypi.yml` for PyPI Trusted Publishing) to
+`.github/workflows/docker.yml` for GHCR, `.github/workflows/replicate.yml` for
+Replicate, and `.github/workflows/pypi.yml` for idempotent PyPI Trusted
+Publishing, all triggering on `push` to `main` as well as releases) to
 `wiltodelta/raiw-source-classify` over SSH using the
 repository-scoped deploy key `RAIW_SOURCE_CLASSIFY_DEPLOY_KEY` (which in turn
 runs `wiltodelta/raiw-source-classify`'s `.github/workflows/sync-release.yml`

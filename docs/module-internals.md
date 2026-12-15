@@ -1333,7 +1333,7 @@ surfaced (4 private-corpus files signed "Ideogram, Inc", 2026-08-08) before its
 vendor row was added on 2026-08-27.
 
 Services that re-sign other vendors' model output (Picsart, Magnific, Perfect
-Corp., Lumo) are registered with `generator_names_platform=False`. Magnific, for
+Corp., Lumo, Runware) are registered with `generator_names_platform=False`. Magnific, for
 example, signs edits made with Imagen, GPT Image or Seedream, and its manifest
 chain can still carry the Google or OpenAI signature. Their name in a claim
 generator therefore does not name the platform. They are listed last among the
@@ -1987,7 +1987,7 @@ derived results influence detection.
 the opt-in 10-provider source-pipeline and synthetic-image classifier
 (`classify_source`, `resolve_weights_path`, and CLI command `classify-source`).
 By default it downloads `config.json` (for Hub download telemetry) and
-`multi-provider-source-v11.npz`
+`multi-provider-source-v12.npz`
 (`allow_pickle=False`, verified by SHA-256 from `wiltodelta/raiw-source-classify`
 on Hugging Face Hub with automatic SHA-256-verified fallback to the matching
 `wiltodelta/raiw-source-classify` GitHub Release, or overridden via
@@ -1996,7 +1996,7 @@ runtime loading across eight `.npz` bundle schemas:
 
 - `multi-provider-source-v11` (`512-d` + embedded `OwensLab/commfor-model-384`
   `ViT-S/16 @ 384` dual-branch split-tail `68-d` selective weight-fp16 ONNX,
-  pinned default schema used by `multi-provider-source-v11.npz`,
+  pinned default schema used by `multi-provider-source-v12.npz` and `v11`,
   `_SourceModelV11`): extends `v10` with 4-teacher permissive logit distillation
   (`CommFor-MIT`, `DINOv2-Reg4-Large`, `SigLIP2-SO400M`, `ConvNeXt-Large-CLIP`),
   `2x2 + 3x3` multi-scale spatial anomaly pooling (`VIT_LAYOUT_V11`, `68-d`),
@@ -4350,7 +4350,9 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   between Thai word characters or inside recognized inline and fenced code,
   contextual `U+00AD` soft hyphens between letter clusters (including the
   `U+00AD U+2011` pairing from [UAX #14](https://www.unicode.org/reports/tr14/#SoftHyphen)),
-  and paired `U+2060` around `U+00D7` or `U+00F7` between decimal digits.
+  paired `U+2060` around `U+00D7` or `U+00F7` between decimal digits, and a
+  single `U+2060` right after `-` or `U+2010` between letters or digits, the
+  typesetting that keeps a hyphenated word on one line (`menopause-\u2060trained`).
   These exceptions do not extend to neighboring zero-width controls. A
   recognized StegCloak or binary payload takes precedence across the input.
   The known Windows AI sequence is removed in an earlier pass.
@@ -4546,7 +4548,12 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   candidate. A generation that fills its token budget without ending on a
   configured EOS token is rejected as potentially truncated. The prompt treats
   source text as data rather than instructions; a coarse extent check rejects
-  severe collapse/expansion of long prose, without claiming semantic verification. Invented, dropped or duplicated service placeholders also reject a
+  severe collapse/expansion of long prose, without claiming semantic verification.
+  A paragraph cluster keeps its locked spans in source order, and one that opens
+  or closes the cluster still does (`_keeps_placeholder_layout`); otherwise the
+  cluster falls back to per-span rewriting, so a list marker cannot move inside
+  its line (`- Bueno et al., British Journal` -> `Bueno et al., British - of Journal`).
+  Invented, dropped or duplicated service placeholders also reject a
   local candidate. Verbatim paragraph echoes are refused before output publication,
   including for caller-supplied rewriters. `_titled_name_phrases` reads selected
   `Mr.`, `Mrs.`, `Ms.`, `Dr.` and `Prof.` phrases with capitalized name words and
