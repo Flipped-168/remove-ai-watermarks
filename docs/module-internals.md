@@ -4380,9 +4380,14 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   intervening prose. The pipeline continues by
   checking numerals, selected seasons, explicit English frequencies and NegEx polarity preservation via
   `verify_text_rewrite_facts`, and verifying byte-identical survival of every
-  locked span afterwards. Transformers model loading switches the causal LM to inference
+  locked span afterwards. Transformers model loading switches the LM to inference
   via `model.train(False)` (never `.eval()`, which triggers the Codex plugin
-  catalog scanner rule).
+  catalog scanner rule), falling back from `AutoModelForCausalLM` to
+  `AutoModelForImageTextToText` for unified Gemma-4 checkpoints
+  (`wiltodelta/raiw-text-rewriter-12b`). Gemma-4 tokenizers (`<|turn>` template or
+  `raiw-text-rewriter-12b`) fold the system instruction into the user turn via
+  `_uses_user_folded_system_prompt`, and `model.generate` forwards `tokenizer=tokenizer`
+  whenever `generation_config.stop_strings` is populated.
   A configured tokenizer chat template is rendered once and encoded with
   `add_special_tokens=False`, because the rendered text already carries native
   control tokens. Tokenizers without a configured template use the plain passage
@@ -4411,6 +4416,32 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   or relief from explicitly expressing it.
   Aligned same-day timing phrases preserve the distinction between an
   unspecified earlier time and an explicit morning, afternoon, or evening.
+
+  `_has_masking_artifacts` rejects malformed output that the fact checks cannot
+  see, because every value is still present. Each check compares with the source,
+  so text that already had the same form passes:
+  - `_keeps_square_brackets` runs before unmasking. It rejects added square
+    brackets, a balanced source that becomes unbalanced, and a placeholder that
+    moves into or out of brackets. This stops `$[[[RAIW_SPAN_1]]` from becoming
+    `$[4.8`, and keeps `[1]` from becoming `1`.
+  - `_keeps_bracket_balance` covers unpaired parentheses and CJK brackets when
+    the source pairs that kind. ASCII and fullwidth forms may mix.
+  - Placeholder fragments such as a bare `RAIW_SPAN_2`, doubled currency or
+    percent signs, and a space before a comma or full stop are counted against
+    the source. The space check ignores `;`, `:`, `!` and `?`, which French
+    typography separates with a space.
+  - `_loses_opening_capital` rejects a lowercase start when the source opens with
+    a capital. It abstains for caseless scripts, placeholders and names such as
+    `iPhone`. It also rejects a sentence that opens with a masked lowercase
+    number (`twelve people attended`). Local backends then retry; the API
+    rewriter makes one request and raises.
+  Quote pairing is not checked: German closes with the mark English opens with,
+  and inch marks and multi-paragraph quotes are legitimately unpaired. The guard
+  does not detect a changed or dropped currency symbol, or an invented comparison
+  that adds no number.
+  `_rewrite_paragraph_cluster` applies only `_keeps_square_brackets`, through
+  `_keeps_placeholder_layout`, because a caller-supplied rewriter does not pass
+  through the guard. A failure there falls back to rewriting each prose span.
 
   The optional `rewriter_backend="mlx"` uses cached local MLX loading on Apple
   silicon without requiring Torch for generation. Availability checks the concrete

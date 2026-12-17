@@ -784,6 +784,33 @@ def test_source_classify_release_surfaces_stay_aligned_with_standalone_version()
     assert '_package_version("raiw-source-classify")' in init_src
     assert f'__version__ = "{version}"' in init_src
 
+    fo_yml = (publish.GITHUB_TEMPLATE_DIR / "fiftyone_plugin" / "fiftyone.yml").read_text(encoding="utf-8")
+    fo_meta = yaml.safe_load(fo_yml)
+    assert str(fo_meta["version"]) == version
+    assert "classify_ai_image_source" in fo_meta["operators"]
+
+    action_meta = yaml.safe_load((publish.GITHUB_TEMPLATE_DIR / "action.yml").read_text(encoding="utf-8"))
+    assert action_meta["runs"]["using"] == "composite"
+    assert {"paths", "fail-on-ai", "json-output"} <= set(action_meta["inputs"])
+    assert {"scanned-count", "ai-count"} <= set(action_meta["outputs"])
+
+    lb_js = (publish.REPO_ROOT / "docs" / "ai-image-detector-leaderboard" / "app.js").read_text(encoding="utf-8")
+    assert "buildBadgeMarkdown" in lb_js
+    assert "copy-badge-btn" in lb_js
+
+    bench_jsonl = (publish.REPO_ROOT / "docs" / "ai-image-detector-bench-dataset" / "data" / "slices.jsonl").read_text(
+        encoding="utf-8"
+    )
+    bench_rows = [json.loads(line) for line in bench_jsonl.splitlines() if line.strip()]
+    assert len(bench_rows) == 12
+    assert sum(int(row["limit"]) for row in bench_rows) == 578
+    bench_py = (publish.CARD_DIR / "benchmark.py").read_text(encoding="utf-8")
+    for row in bench_rows:
+        assert row["dataset_id"] in bench_py
+        assert row["revision"] in bench_py
+    card_md = (publish.CARD_DIR / "README.md").read_text(encoding="utf-8")
+    assert "wiltodelta/ai-image-detector-false-positives-bench" in card_md
+
     for drift_path in (
         publish.CARD_DIR / "demo.ipynb",
         publish.REPO_ROOT / "docs" / "source-classify-space" / "README.md",

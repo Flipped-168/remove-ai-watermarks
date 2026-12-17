@@ -1,4 +1,4 @@
-"""Gradio ZeroGPU demo Space for ``wiltodelta/ai-text-humanizer`` (``wiltodelta/raiw-text-rewriter-9b``)."""
+"""Gradio ZeroGPU demo Space for ``wiltodelta/ai-text-humanizer`` (``wiltodelta/raiw-text-rewriter-12b``)."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ import time
 import gradio as gr
 import spaces
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForImageTextToText, AutoTokenizer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger(__name__)
 
-MODEL_ID = "wiltodelta/raiw-text-rewriter-9b"
+MODEL_ID = "wiltodelta/raiw-text-rewriter-12b"
 SYSTEM_PROMPT = (
     "Rewrite the user's passage into natural, authentic human prose in the same language. "
     "Preserve every concrete fact, number, date, percentage, proper noun, technical identifier, "
@@ -23,7 +23,7 @@ SYSTEM_PROMPT = (
 
 log.info("Loading tokenizer and bf16 weights for %s...", MODEL_ID)
 TOKENIZER = AutoTokenizer.from_pretrained(MODEL_ID)
-MODEL = AutoModelForCausalLM.from_pretrained(
+MODEL = AutoModelForImageTextToText.from_pretrained(
     MODEL_ID,
     dtype=torch.bfloat16,
     low_cpu_mem_usage=True,
@@ -43,8 +43,7 @@ def rewrite_text(text: str, temperature: float, max_new_tokens: int) -> tuple[st
     MODEL.to(device)
 
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": cleaned},
+        {"role": "user", "content": f"{SYSTEM_PROMPT}\n\n{cleaned}"},
     ]
     try:
         prompt = TOKENIZER.apply_chat_template(
@@ -66,6 +65,7 @@ def rewrite_text(text: str, temperature: float, max_new_tokens: int) -> tuple[st
     with torch.inference_mode():
         out = MODEL.generate(
             **inputs,
+            tokenizer=TOKENIZER,
             max_new_tokens=int(max_new_tokens),
             do_sample=temperature > 0,
             temperature=max(float(temperature), 1e-5),
@@ -111,14 +111,15 @@ EXAMPLES = [
     ],
 ]
 
-with gr.Blocks(title="AI Text Humanizer - 9-Language Factual Rewriter (Qwen3.5-9B)") as demo:
+with gr.Blocks(title="AI Text Humanizer - 9-Language Factual Rewriter (Gemma-4-12B)") as demo:
     gr.Markdown(
         """
 # AI Text Humanizer (`wiltodelta/ai-text-humanizer`)
 
-Apache-2.0, **9-language** factual prose rewriter built on **Qwen3.5-9B** (`qwen35-9b-v9-dpo`).
-Preserves every number, date, percentage, proper noun, and technical identifier while removing
-synthetic phrasing (`98.3%` exact numeric fidelity, `93.9%` strict fact pass across 35 domains & 9 languages).
+Apache-2.0, **9-language** factual prose rewriter built on **Google Gemma-4-12B** (`gemma4-12b-v11-2-dpo`).
+Preserves every number, date, percentage, proper noun, list, and technical identifier while removing
+synthetic phrasing (`0.991` Non-EN bidirectional NLI, `18/18` exact numeric and list preservation in
+fact-masked API mode, and `3/12` strict `Human + NLI>=0.80 + num_exact` passes on live GPTZero 5.0b).
 """
     )
     with gr.Row():
@@ -142,13 +143,13 @@ synthetic phrasing (`98.3%` exact numeric fidelity, `93.9%` strict fact pass acr
     gr.Markdown(
         """
 ---
-**Run locally in 1 command (Ollama, 5.3 GiB GGUF):**
+**Run locally in 1 command (Ollama, 6.9 GiB GGUF):**
 ```bash
 ollama run hf.co/wiltodelta/ai-text-humanizer:Q4_K_M
 ```
 [GGUF weights](https://huggingface.co/wiltodelta/ai-text-humanizer) ·
-[bf16 weights](https://huggingface.co/wiltodelta/raiw-text-rewriter-9b) ·
-[MLX 4-bit (Apple Silicon)](https://huggingface.co/wiltodelta/raiw-text-rewriter-9b-mlx-4bit) ·
+[bf16 weights](https://huggingface.co/wiltodelta/raiw-text-rewriter-12b) ·
+[MLX 4-bit (Apple Silicon)](https://huggingface.co/wiltodelta/raiw-text-rewriter-12b-mlx-4bit) ·
 [GitHub](https://github.com/wiltodelta/ai-text-humanizer) ·
 [Hosted tools at raiw.cc](https://raiw.cc)
 """
