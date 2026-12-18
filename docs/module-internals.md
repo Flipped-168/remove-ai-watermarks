@@ -1392,7 +1392,10 @@ Key contracts:
   before structured JSON parsing and tag matching, and structured
   `generationParams.modelName` or `mflux_version`/`model` JSON is reduced to
   its recognized generator/model name before attribution so local paths,
-  prompts, and surrounding JSON never become a platform label.
+  prompts, and surrounding JSON never become a platform label. A top-level
+  JSON `Generator` string must match a known generator name exactly after
+  trimming whitespace and ignoring case. This also covers `ASCII{` records
+  without the usual NUL padding.
 - Native audio creation comments use `_internal/audio_creation.py`: exact
   `made with suno[ studio]; created=<ISO timestamp>[; id=<UUID>]` declarations
   become the unsigned `audio_generator` field. Non-Studio declarations require
@@ -4420,25 +4423,49 @@ default package, Homebrew installs, and `remove-ai-watermarks mcp`:
   `_has_masking_artifacts` rejects malformed output that the fact checks cannot
   see, because every value is still present. Each check compares with the source,
   so text that already had the same form passes:
+  - `_repair_placeholder_brackets` runs first. When a candidate's placeholders or
+    brackets differ from the source, it rewrites every bracket run around a
+    placeholder to `[[RAIW_SPAN_n]]`, so `$[[[RAIW_SPAN_1]]` and a bare
+    `RAIW_SPAN_1` are retried as valid text instead of rejected. A source with a
+    legitimate bracket beside a placeholder still fails the bracket check after
+    the repair. `_rewrite_paragraph_cluster` applies the same repair.
   - `_keeps_square_brackets` runs before unmasking. It rejects added square
     brackets, a balanced source that becomes unbalanced, and a placeholder that
-    moves into or out of brackets. This stops `$[[[RAIW_SPAN_1]]` from becoming
-    `$[4.8`, and keeps `[1]` from becoming `1`.
+    moves into or out of brackets. This stops `[[[RAIW_SPAN_1]]` from becoming
+    `[$4.8`, and keeps `[1]` from becoming `1`.
   - `_keeps_bracket_balance` covers unpaired parentheses and CJK brackets when
     the source pairs that kind. ASCII and fullwidth forms may mix.
-  - Placeholder fragments such as a bare `RAIW_SPAN_2`, doubled currency or
+  - Placeholder fragments such as a bare `RAIW_SPAN_2`, adjacent currency signs, doubled
     percent signs, and a space before a comma or full stop are counted against
     the source. The space check ignores `;`, `:`, `!` and `?`, which French
     typography separates with a space.
   - `_loses_opening_capital` rejects a lowercase start when the source opens with
     a capital. It abstains for caseless scripts, placeholders and names such as
-    `iPhone`. It also rejects a sentence that opens with a masked lowercase
-    number (`twelve people attended`). Local backends then retry; the API
-    rewriter makes one request and raises.
+    `iPhone`. `_capitalize_opening_fact` runs first: a masked lowercase fact that
+    the model moved to the start becomes `Twelve people attended`. A fact
+    followed by `to` (`five steps to build a system`) stays lowercase and is
+    rejected, because it is usually a fragment.
+  `_mask_local_rewrite_facts` masks a currency sign together with the amount
+  beside it (`$4.8`, `30 €`, `R$40`), so placeholder equality rejects a changed
+  or dropped sign. A citation such as `[1]` is masked with its brackets; a link
+  label `[12](url)` is not. Numerals are read whole beside CJK letters
+  (`₩15,000이며`, `3,000人`), so they are masked and fact-checked.
+  `_preserves_amount_currency` covers every mode, native RAIW backends included,
+  which skip fact masking: a sign attached to an amount in either text must be
+  attached to or named near (`dollars`, `евро`, `円`) the same amount in the other.
+  `_reverses_percent_change` rejects a percentage whose single direction word
+  (English or Russian, such as `rose` or `упали`) flips to the opposite one.
+  In German text (`_capitalizes_every_noun`, a confident language-classifier
+  verdict), capitalized words are masked as names only in runs of two or more
+  or when written in capitals, because every noun is capitalized.
+  The native fact check reads thousands groupings (`3,400`, `3.400`, `3 400`),
+  a decimal comma, a unit glued to a number (`4GB`) and a number before a full
+  stop as one value. `_unscale_numbers` pairs `25 тысяч` with `25 000` when the
+  text names the scale, and written numbers in English, Russian, Spanish,
+  Portuguese, French, German and Italian allow the same count of extra digits.
   Quote pairing is not checked: German closes with the mark English opens with,
   and inch marks and multi-paragraph quotes are legitimately unpaired. The guard
-  does not detect a changed or dropped currency symbol, or an invented comparison
-  that adds no number.
+  does not detect an invented comparison that adds no number.
   `_rewrite_paragraph_cluster` applies only `_keeps_square_brackets`, through
   `_keeps_placeholder_layout`, because a caller-supplied rewriter does not pass
   through the guard. A failure there falls back to rewriting each prose span.
