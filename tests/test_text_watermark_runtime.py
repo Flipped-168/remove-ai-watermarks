@@ -634,10 +634,11 @@ def test_raiw_rewriter_uses_v7_sampling_temperature(monkeypatch, model_id, expec
             self.text = text
             self.finish_reason = "stop"
 
-    def _make_sampler(*, temp, top_p):
+    def _make_sampler(*, temp, top_p, top_k=0):
         captured["temp"] = temp
         captured["top_p"] = top_p
-        return (temp, top_p)
+        captured["top_k"] = top_k
+        return (temp, top_p, top_k)
 
     def _stream_generate(*_args, **_kwargs):
         yield _Resp("The archive loans books and hosts reading groups.")
@@ -650,7 +651,8 @@ def test_raiw_rewriter_uses_v7_sampling_temperature(monkeypatch, model_id, expec
     monkeypatch.setattr(text_module, "_classify_text_language", lambda _text: ("en", 0.99))
     rewrite = text_module._build_mlx_lm_rewriter(model_id, "sys", device="cpu", seed=0, validator=None)
     rewrite("The archive lends books and holds reading groups.")
-    assert captured == {"temp": expected_temp, "top_p": expected_top_p}
+    expected_top_k = 64 if expected_temp == 1.0 else 0
+    assert captured == {"temp": expected_temp, "top_p": expected_top_p, "top_k": expected_top_k}
 
 
 def test_raiw_rewriter_retries_high_overlap_copy_and_falls_back_cleanly(monkeypatch):
@@ -689,9 +691,9 @@ def test_raiw_rewriter_retries_high_overlap_copy_and_falls_back_cleanly(monkeypa
             self.text = text
             self.finish_reason = "stop"
 
-    def _make_sampler(*, temp, top_p):
+    def _make_sampler(*, temp, top_p, top_k=0):
         temps.append(temp)
-        return (temp, top_p)
+        return (temp, top_p, top_k)
 
     # Case 1: attempt 0 copies closely -> retries with bumped temp -> accepts attempt 1
     outputs = iter([high_overlap, fresh_rewrite])
@@ -749,10 +751,21 @@ def test_raiw_rewriter_retries_high_overlap_copy_and_falls_back_cleanly(monkeypa
         ("Participaron veinte alumnos y tres de ellos", "Participaron 20 alumnos y 3 de ellos", True),
         ("Participaron veinte alumnos", "Participaron 20 alumnos y 3 profesores", False),
         ("Erano venti studenti e due docenti", "Erano 20 studenti e 2 docenti", True),
+        ("copy 2 GB batches at 25 MB/s.", "copy 2GB batches at 25MB/s.", True),
+        ("За последние пятнадцать лет в тридцати километрах.", "За последние 15 лет в 30 километрах.", True),  # noqa: RUF001
+        ("За последние пятнадцать лет.", "За последние 99 лет.", False),  # noqa: RUF001
     ],
 )
 def test_native_raiw_fact_guard_allows_paraphrases_and_blocks_fact_drift(source, candidate, expected):
     assert text_module._verify_native_raiw_facts(source, candidate) is expected
+
+
+def test_local_rewrite_attempt_temperature_steps_down_on_guard_retry_and_up_on_anticopy():
+    assert text_module._local_rewrite_attempt_temperature(1.0, 0, has_fallback=False) == 1.0
+    assert text_module._local_rewrite_attempt_temperature(1.0, 1, has_fallback=False) == 0.82
+    assert text_module._local_rewrite_attempt_temperature(1.0, 2, has_fallback=False) == 0.64
+    assert text_module._local_rewrite_attempt_temperature(1.0, 1, has_fallback=True) == 1.04
+    assert text_module._local_rewrite_attempt_temperature(1.0, 2, has_fallback=True) == 1.08
 
 
 def test_remove_text_invisible_merges_paragraphs_for_native_raiw(monkeypatch):
@@ -857,3 +870,103 @@ def test_load_local_rewriter_cached_falls_back_to_image_text_to_text(monkeypatch
         ]
     finally:
         text_module._load_local_rewriter_cached.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("model_id", "expected"),
+    [
+        ("wiltodelta/raiw-text-rewriter-12b", True),
+        ("wiltodelta/raiw-text-rewriter-4b", True),
+        ("wiltodelta/ai-text-humanizer", True),
+        ("hf.co/wiltodelta/ai-text-humanizer:Q4_K_M", True),
+        ("Qwen/Qwen2.5-7B-Instruct", False),
+    ],
+)
+def test_is_raiw_rewriter_model_recognizes_humanizer_alias(model_id, expected):
+    assert text_module._is_raiw_rewriter_model(model_id) is expected
+
+
+@pytest.mark.parametrize(
+    ("source", "candidate", "expected"),
+    [
+        ("Managed FineReader Online and its API.", "Managed FineReader Online and its API at ABBYY.", False),
+        ("Published notes on the blog.", "Published notes at https://example.com/.", False),
+        ("Tracked one day of coding.", "Tracked 99 days of coding.", False),
+        ("It took 3 months to ship.", "It took three months to ship.", True),
+        ("A brief summary of the plan.", "This may be a brief summary of the plan.", True),
+    ],
+)
+def test_native_raiw_fact_guard_bidirectional_and_symmetric_cardinals(source, candidate, expected):
+    assert text_module._verify_native_raiw_facts(source, candidate) is expected
+
+
+def test_render_local_rewrite_prompt_appends_placeholder_suffix_only_when_present():
+    seen: list[list[dict[str, str]]] = []
+
+    class _Gemma4Tok:
+        chat_template = "<|turn>user\n...<turn|>"
+        name_or_path = "wiltodelta/raiw-text-rewriter-4b"
+
+        def apply_chat_template(self, messages, **_kwargs):
+            seen.append(messages)
+            return messages[-1]["content"]
+
+    tok = _Gemma4Tok()
+    text_module._render_local_rewrite_prompt(tok, text_module._TEXT_REWRITE_RAIW_SYSTEM_PROMPT, "Plain prose.")
+    text_module._render_local_rewrite_prompt(
+        tok, text_module._TEXT_REWRITE_RAIW_SYSTEM_PROMPT, "Check [[RAIW_SPAN_0]] now."
+    )
+    assert "[[RAIW_SPAN_k]]" not in seen[0][0]["content"]
+    assert "[[RAIW_SPAN_k]]" in seen[1][0]["content"]
+
+
+def test_uses_user_folded_system_prompt_covers_4b_without_folding_9b():
+    class _Tok4B:
+        chat_template = None
+        name_or_path = "wiltodelta/raiw-text-rewriter-4b"
+
+    class _Tok9B:
+        chat_template = "<|im_start|>system\n"
+        name_or_path = "wiltodelta/raiw-text-rewriter-9b"
+
+    assert text_module._uses_user_folded_system_prompt(_Tok4B()) is True
+    assert text_module._uses_user_folded_system_prompt(_Tok9B()) is False
+
+
+def test_rewrite_paragraph_cluster_falls_back_on_placeholder_mismatch_but_propagates_oom():
+    calls: list[str] = []
+
+    def _dropping_rewriter(text: str) -> str:
+        calls.append(text)
+        if "[[RAIW_SPAN_0]]" in text:
+            raise text_module._PlaceholderMismatchError("dropped placeholder")
+        return text.replace("Read", "Review").replace("today", "now")
+
+    result = text_module.remove_text_invisible(
+        "Read `config.toml` today.",
+        rewriter=_dropping_rewriter,
+    )
+    assert "`config.toml`" in result.cleaned_text
+    assert result.cleaned_text == "Review `config.toml` now."
+    assert any("[[RAIW_SPAN_0]]" in c for c in calls)
+
+    def _oom_rewriter(_text: str) -> str:
+        raise RuntimeError("CUDA out of memory")
+
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        text_module.remove_text_invisible("Read `config.toml` today.", rewriter=_oom_rewriter)
+
+
+def test_anticopy_catches_high_overlap_unspaced_cjk():
+    ja_src = (
+        "大規模言語モデルを活用した自動文章生成は近年急速に普及しており、"
+        "企業の業務効率化や研究開発の現場で幅広く導入されているが、"
+        "出力品質の検証と事実確認の仕組みが依然として重要な課題として残っている。"
+    )
+    ja_copy = ja_src.replace("残っている。", "残されている。")
+    accepted, fallback = text_module._accept_or_record_anticopy(
+        ja_src, ja_copy, native_factual=True, best_fallback=None
+    )
+    assert accepted is None
+    assert fallback is not None
+    assert fallback[1] == ja_copy

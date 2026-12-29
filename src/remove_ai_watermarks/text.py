@@ -54,12 +54,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from remove_ai_watermarks._internal.c2pa import c2pa_vendor_platform, claim_generator_platform, parse_c2pa_chunk
+from remove_ai_watermarks._internal.constants import C2PA_SIGNER_PLATFORM_BY_ORG
 from remove_ai_watermarks._internal.emoji_flag_codes import EMOJI_FLAG_TAG_CODES
 from remove_ai_watermarks._internal.standardized_variants import STANDARDIZED_VARIATION_BASES
+from remove_ai_watermarks._internal.svg import (
+    C2PA_TEXT_MARKER_KEYS as _C2PA_TEXT_MARKER_KEYS,
+)
+from remove_ai_watermarks._internal.svg import (
+    SVG_SIGNAL_NAMES,
+    SvgProvenanceResult,
+    inspect_and_strip_svg,
+)
 from remove_ai_watermarks._internal.utils import staged_sibling
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     _DocumentRepairer = Callable[[tuple[str, ...], tuple[str, ...]], list[str] | tuple[str, ...] | None]
 
@@ -135,11 +144,19 @@ _TEXT_REWRITE_RAIW_SYSTEM_PROMPT = (
     "polarity, causal claim, and Markdown structure with 100% fidelity. "
     "Do not add new facts, omit existing facts, or include preamble."
 )
+_TEXT_REWRITE_RAIW_PLACEHOLDER_SUFFIX = (
+    " Preserve every [[RAIW_SPAN_k]] token verbatim, once, in its exact position; "
+    "never invent, split, or drop placeholder tokens."
+)
 
 
-def _is_raiw_rewriter_model(model_id: str) -> bool:
+def is_raiw_rewriter_model(model_id: str) -> bool:
     """Return True when ``model_id`` targets a fine-tuned RAIW factual text rewriter."""
-    return "raiw-text-rewriter" in model_id.lower()
+    lowered = model_id.lower()
+    return "raiw-text-rewriter" in lowered or "ai-text-humanizer" in lowered
+
+
+_is_raiw_rewriter_model = is_raiw_rewriter_model
 
 
 DEFAULT_ALPHA_001_Z = 2.3263478740408408
@@ -205,6 +222,18 @@ _ZERO_WIDTH_CODEPOINTS: frozenset[int] = frozenset(
         0x1D17A,  # MUSICAL SYMBOL END PHRASE
         0xE0000,  # UNASSIGNED TAG PREFIX
     }
+)
+
+# C-level regexes for steganographic scans: _STEGO_CANDIDATE_RE keeps CPython's
+# BMP BIGCHARSET plus one astral range (filtering astral matches via
+# _is_invisible_or_stego_cp) so non-ASCII scans avoid linear opcode walks.
+_VARIATION_SELECTOR_RE = re.compile(r"[\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+_STEGO_CANDIDATE_RE = re.compile(
+    "["
+    + re.escape("".join(chr(cp) for cp in sorted(_ZERO_WIDTH_CODEPOINTS) if cp <= 0xFFFF))
+    + r"\ue200-\ue20f\ufdd0-\ufdef\ufe00-\ufe0f\ufff0-\ufff8\ufffe\uffff"
+    + r"\U0001bca0-\U0010ffff"
+    + "]"
 )
 
 _NON_JOINING_ARABIC_CPS: frozenset[int] = frozenset(
@@ -910,6 +939,8 @@ def _parse_innamark_tag(raw_bytes: bytes) -> str | None:
 
 def _detect_innamark_payload(text: str) -> str | None:
     """Detect and decode an ``Innamark`` (``arXiv:2502.12710``) whitespace watermark."""
+    if text.isascii() or not any(ch in text for ch in _INNAMARK_CHARS):
+        return None
     space_stream = "".join(ch for ch in text if ch in _INNAMARK_CHARS)
     if len(space_stream) < 8:
         return None
@@ -946,6 +977,8 @@ def _detect_innamark_payload(text: str) -> str | None:
 
 def _detect_stegcloak_stream(text: str) -> str | None:
     """Detect a ``KuroLabs/stegcloak`` zero-width stream and decode its framing metadata or payload."""
+    if text.isascii():
+        return None
     for match in re.finditer(r"[\u200c\u200d\u2061\u2062\u2063\u2064]{6,}", text):
         run = match.group(0)
         if not any(ch in run for ch in ("\u2061", "\u2062", "\u2063", "\u2064")):
@@ -975,6 +1008,8 @@ def _detect_stegcloak_stream(text: str) -> str | None:
 
 def _detect_zero_width_binary_payload(text: str) -> dict[str, str]:
     """Decode covert payloads from ``GroundTruth-MCP``, ``zengkan0703``, ``BitJacker``, and ``phantomoji``."""
+    if text.isascii():
+        return {}
     found: dict[str, str] = {}
 
     gt_match = re.search(r"[\u2061\u2062]{64}", text)
@@ -1033,26 +1068,34 @@ def _detect_variation_selector_stego_payload(
     excluded_indices: frozenset[int] = frozenset(),
 ) -> dict[str, str]:
     """Decode ``paulgb/emoji-encoder``, ``prospectorlabs/subtext-spec``, and ``chinmay29hub/stegmoji`` VS runs."""
+    if text.isascii():
+        return {}
     found: dict[str, str] = {}
     runs: list[list[int]] = []
     current: list[int] = []
+    prev_end = -1
 
-    for idx, ch in enumerate(text):
+    for match in _VARIATION_SELECTOR_RE.finditer(text):
+        idx = match.start()
         if idx in excluded_indices:
             if current:
                 runs.append(current)
                 current = []
+            prev_end = -1
             continue
-        byte_val = variation_selector_to_byte(ch)
-        if byte_val is not None:
-            current.append(byte_val)
-        elif ch == "\u200a" and current:
-            # prospectorlabs/subtext-spec inserts U+200A every 30 VS codepoints for LINE compatibility
+        byte_val = variation_selector_to_byte(match.group(0))
+        if byte_val is None:
             continue
-        else:
-            if current:
-                runs.append(current)
-                current = []
+        # prospectorlabs/subtext-spec inserts U+200A every 30 VS codepoints for LINE compatibility
+        if (
+            current
+            and idx != prev_end
+            and not all(text[pos] == "\u200a" and pos not in excluded_indices for pos in range(prev_end, idx))
+        ):
+            runs.append(current)
+            current = []
+        current.append(byte_val)
+        prev_end = idx + 1
     if current:
         runs.append(current)
 
@@ -1231,21 +1274,6 @@ def _fenced_code_spans(content: str) -> list[tuple[int, int]]:
     return fences
 
 
-def _iter_outside_fences(pattern: re.Pattern[str], content: str) -> Iterator[re.Match[str]]:
-    """Yield regex matches in ``content`` that do not overlap Markdown fenced code blocks."""
-    fences = _fenced_code_spans(content)
-    if not fences:
-        yield from pattern.finditer(content)
-        return
-    remaining = iter(fences)
-    fence = next(remaining, None)
-    for match in pattern.finditer(content):
-        while fence is not None and fence[1] <= match.start():
-            fence = next(remaining, None)
-        if fence is None or fence[0] >= match.end():
-            yield match
-
-
 def _sub_outside_fences(
     pattern: re.Pattern[str],
     replace: Callable[[re.Match[str]], str],
@@ -1373,160 +1401,80 @@ def _strip_html_c2pa(text: str) -> tuple[str, _HtmlC2paMatch | None]:
     )
 
 
-_SVG_ROOT_RE = re.compile(r"[<:]svg", re.IGNORECASE)
-_DATA_IMAGE_URI_HINT_RE = re.compile(r"data:image/", re.IGNORECASE)
-_SVG_IMAGE_ELEMENT_RE = re.compile(
-    r"<(?:[A-Za-z_][\w.-]*:)?(?:image|feImage)\b[^<>\"']*(?:(?:\"[^\"]*\"|'[^']*')[^<>\"']*)*>",
-    re.IGNORECASE,
-)
-_SVG_DATA_URI_HREF_RE = re.compile(
-    r"(?P<prefix>\b(?:xlink:)?href\s*=\s*(?P<quote>[\"'])data:image/"
-    r"(?:jpeg|jpg|png|webp|gif)(?:;[^;,\"'\s]*)*;base64,)"
-    r"(?P<payload>[^\"']+)"
-    r"(?P=quote)",
-    re.IGNORECASE,
-)
-_C2PA_TEXT_MARKER_KEYS: tuple[str, ...] = (
-    "issuer",
-    "ai_tool",
-    "source_type",
-    "claim_generator",
-    "soft_binding",
-    "synthid_watermark",
-)
-
-
-def has_svg_root(text: str) -> bool:
-    """Return True when ``text`` contains an SVG root or namespaced ``svg`` tag."""
-    return _SVG_ROOT_RE.search(text) is not None
-
-
-@dataclass(frozen=True)
-class _SvgEmbeddedRasterMatch:
-    image_count: int
-    formats: tuple[str, ...]
-    c2pa_info: dict[str, Any]
-    embedded_markers: dict[str, str]
-    surviving_markers: dict[str, str]
-
-
-def _decode_base64_payload(payload: str) -> bytes | None:
-    """Decode a base64 payload, skipping whitespace compaction on the common clean path."""
-    try:
-        return base64.b64decode(payload, validate=True)
-    except (ValueError, binascii.Error):
-        compact = "".join(payload.split())
-        if not compact:
-            return None
-        try:
-            return base64.b64decode(compact, validate=True)
-        except (ValueError, binascii.Error):
-            return None
-
-
-def _svg_embedded_marker_dict(
-    image_count: int,
-    formats: Iterable[str],
-    c2pa_info: dict[str, Any],
-    embedded_markers: dict[str, str],
-) -> dict[str, str]:
-    """Build normalized metadata marker entries for SVG embedded raster provenance."""
-    fmt_desc = ", ".join(sorted(formats)) or "raster"
-    out: dict[str, str] = {"svg_embedded_raster": f"{image_count} embedded {fmt_desc} image(s) with AI metadata"}
-    for key, value in embedded_markers.items():
-        if key not in _C2PA_TEXT_MARKER_KEYS:
-            out.setdefault(f"svg_embedded_{key}", value)
-    for key in _C2PA_TEXT_MARKER_KEYS:
-        if key in c2pa_info:
-            out[f"c2pa_{key}"] = str(c2pa_info[key])
-    return out
-
-
-def _strip_svg_embedded_raster_metadata(
+def _inspect_and_strip_svg_outside_fences(
     text: str,
     *,
-    keep_standard: bool = True,
-    strip: bool = True,
-) -> tuple[str, _SvgEmbeddedRasterMatch | None]:
-    """Inspect and strip AI metadata (including C2PA JUMBF) from base64 rasters inside SVG ``<image>`` tags."""
-    if _DATA_IMAGE_URI_HINT_RE.search(text) is None or not has_svg_root(text):
-        return text, None
-
-    from remove_ai_watermarks.metadata import strip_raster_bytes_ai_metadata
-
-    image_count = 0
-    formats: set[str] = set()
-    c2pa_info: dict[str, Any] = {}
-    embedded_markers: dict[str, str] = {}
-    surviving_count = 0
-    surviving_formats: set[str] = set()
-    surviving_c2pa: dict[str, Any] = {}
-    surviving_embedded: dict[str, str] = {}
-
-    def _scrub_href(match: re.Match[str]) -> str:
-        nonlocal image_count, surviving_count
-        raw = _decode_base64_payload(match.group("payload"))
-        if not raw:
-            return match.group(0)
-
-        cleaned_bytes, fmt, raster_markers, raster_c2pa = strip_raster_bytes_ai_metadata(
-            raw,
+    source: Path | None,
+    keep_standard: bool,
+    strip: bool,
+    check_embedded_rasters: bool,
+) -> tuple[str, SvgProvenanceResult]:
+    """Run deterministic SVG inspection/stripping only outside Markdown fenced code blocks."""
+    fences = _fenced_code_spans(text)
+    if not fences:
+        return inspect_and_strip_svg(
+            text,
+            source=source,
             keep_standard=keep_standard,
             strip=strip,
+            check_embedded_rasters=check_embedded_rasters,
         )
-        if not raster_markers:
-            return match.group(0)
-
-        image_count += 1
-        if fmt:
-            formats.add(fmt)
-        for key, value in raster_c2pa.items():
-            c2pa_info.setdefault(key, value)
-        for key, value in raster_markers.items():
-            embedded_markers.setdefault(key, value)
-        if not strip:
-            return match.group(0)
-        if cleaned_bytes == raw:
-            surviving_count += 1
-            if fmt:
-                surviving_formats.add(fmt)
-            for key, value in raster_c2pa.items():
-                surviving_c2pa.setdefault(key, value)
-            for key, value in raster_markers.items():
-                surviving_embedded.setdefault(key, value)
-            return match.group(0)
-
-        new_b64 = base64.b64encode(cleaned_bytes).decode("ascii")
-        quote = match.group("quote")
-        return f"{match.group('prefix')}{new_b64}{quote}"
-
-    if not strip:
-        for tag_match in _iter_outside_fences(_SVG_IMAGE_ELEMENT_RE, text):
-            for href_match in _SVG_DATA_URI_HREF_RE.finditer(tag_match.group(0)):
-                _scrub_href(href_match)
-        cleaned = text
-    else:
-        cleaned = _sub_outside_fences(
-            _SVG_IMAGE_ELEMENT_RE,
-            lambda tag_match: _SVG_DATA_URI_HREF_RE.sub(_scrub_href, tag_match.group(0)),
-            text,
-        )
-    if image_count == 0:
-        return text, None
-    surviving_markers = (
-        _svg_embedded_marker_dict(surviving_count, surviving_formats, surviving_c2pa, surviving_embedded)
-        if surviving_count > 0
-        else {}
-    )
-    return (
-        cleaned,
-        _SvgEmbeddedRasterMatch(
-            image_count=image_count,
-            formats=tuple(sorted(formats)),
-            c2pa_info=c2pa_info,
-            embedded_markers=embedded_markers,
-            surviving_markers=surviving_markers,
-        ),
+    parts: list[str] = []
+    merged_signals: list[str] = []
+    merged_markers: dict[str, str] = {}
+    merged_c2pa: dict[str, Any] = {}
+    merged_caveats: list[str] = []
+    merged_surviving: dict[str, str] = {}
+    merged_formats: set[str] = set()
+    total_rasters = 0
+    total_manifests = 0
+    has_meta = False
+    asserts_ai = False
+    platform_hint: str | None = None
+    cursor = 0
+    for f_start, f_end in (*fences, (len(text), len(text))):
+        if f_start > cursor:
+            cleaned_seg, seg_res = inspect_and_strip_svg(
+                text[cursor:f_start],
+                source=None,
+                keep_standard=keep_standard,
+                strip=strip,
+                check_embedded_rasters=check_embedded_rasters,
+            )
+            parts.append(cleaned_seg)
+            for sig in seg_res.signals:
+                if sig not in merged_signals:
+                    merged_signals.append(sig)
+            for k, v in seg_res.markers.items():
+                merged_markers.setdefault(k, v)
+            for k, v in seg_res.c2pa_info.items():
+                merged_c2pa.setdefault(k, v)
+            for cav in seg_res.caveats:
+                if cav not in merged_caveats:
+                    merged_caveats.append(cav)
+            merged_surviving.update(seg_res.surviving_markers)
+            merged_formats.update(seg_res.embedded_raster_formats)
+            total_rasters += seg_res.embedded_raster_count
+            total_manifests += seg_res.c2pa_manifest_count
+            has_meta = has_meta or seg_res.has_metadata_block
+            asserts_ai = asserts_ai or seg_res.asserts_ai
+            if platform_hint is None and seg_res.platform_hint is not None:
+                platform_hint = seg_res.platform_hint
+        if f_end > f_start:
+            parts.append(text[f_start:f_end])
+        cursor = f_end
+    return "".join(parts), SvgProvenanceResult(
+        signals=tuple(merged_signals),
+        markers=merged_markers,
+        c2pa_info=merged_c2pa,
+        asserts_ai=asserts_ai,
+        embedded_raster_count=total_rasters,
+        embedded_raster_formats=tuple(sorted(merged_formats)),
+        platform_hint=platform_hint,
+        caveats=tuple(merged_caveats),
+        surviving_markers=merged_surviving,
+        c2pa_manifest_count=total_manifests,
+        has_metadata_block=has_meta,
     )
 
 
@@ -1540,10 +1488,14 @@ class _VsrMarkMatch:
 
 def _detect_vsrmark(text: str) -> _VsrMarkMatch | None:
     """Locate a CRC-validated VSRMark frame among variation selectors."""
+    if text.isascii():
+        return None
     positions: list[int] = []
     values = bytearray()
     variant_trailers: set[int] = set()
-    for idx, ch in enumerate(text):
+    for match in _VARIATION_SELECTOR_RE.finditer(text):
+        idx = match.start()
+        ch = match.group(0)
         value = variation_selector_to_byte(ch)
         if value is None:
             continue
@@ -2097,9 +2049,19 @@ def _extract_and_strip_stego_codepoints(
     unless a recognized zero-width payload takes precedence. Combining
     grapheme joiners that block canonical mark reordering are also preserved.
     """
+    if text.isascii():
+        return text, None, 0, 0, 0
     original_length = len(text)
     text, tags_payload = _strip_unicode_tags(text)
     tag_codepoint_count = original_length - len(text)
+    stego_matches = [
+        (match.start(), ch, cp)
+        for match in _STEGO_CANDIDATE_RE.finditer(text)
+        if _is_invisible_or_stego_cp(cp := ord(ch := match.group(0)))
+    ]
+    if not stego_matches:
+        return text, tags_payload, tag_codepoint_count, tag_codepoint_count, 0
+
     valid_bidi_indices = _valid_rtl_bidi_indices(text)
     contextual_indices: set[int] = _contextual_zwsp_indices(text) if preserve_contextual_controls else set()
     if preserve_contextual_controls and "\u2060" in text:
@@ -2117,10 +2079,13 @@ def _extract_and_strip_stego_codepoints(
                 )
             offset += len(span.text)
     out: list[str] = []
+    cursor = 0
     n = len(text)
 
-    for idx, ch in enumerate(text):
-        cp = ord(ch)
+    for idx, ch, cp in stego_matches:
+        if idx > cursor:
+            out.append(text[cursor:idx])
+        cursor = idx + 1
 
         if (
             _is_assistant_citation_cp(cp) and idx not in code_citation_indices
@@ -2206,6 +2171,8 @@ def _extract_and_strip_stego_codepoints(
 
         out.append(ch)
 
+    if cursor < n:
+        out.append(text[cursor:])
     return "".join(out), tags_payload, removed_count, tag_codepoint_count, anomalous_zw_count
 
 
@@ -2218,6 +2185,9 @@ def _platform_from_c2pa_info(c2pa_info: dict[str, Any]) -> str | None:
         resolved = claim_generator_platform(generator) or c2pa_vendor_platform(generator)
         if resolved is not None:
             return resolved
+    issuer = c2pa_info.get("issuer")
+    if isinstance(issuer, str) and issuer in C2PA_SIGNER_PLATFORM_BY_ORG:
+        return C2PA_SIGNER_PLATFORM_BY_ORG[issuer]
     for key in ("ai_tool", "issuer", "claim_generator", "soft_binding"):
         val = c2pa_info.get(key)
         if isinstance(val, str) and val.strip():
@@ -2275,7 +2245,7 @@ def _inspect_and_strip_text(
     source: Path | None = None,
     *,
     keep_standard: bool = True,
-    strip_embedded_rasters: bool = True,
+    strip_svg: bool = True,
     check_embedded_rasters: bool = True,
 ) -> tuple[TextProvenanceReport, str, dict[str, str]]:
     """Run all deterministic text provenance, steganography, and homoglyph inspection/stripping passes."""
@@ -2340,29 +2310,26 @@ def _inspect_and_strip_text(
         if html_match.outside_head:
             caveats.append("C2PA Appendix A.7 warning: C2PA HTML element found outside <head>.")
 
-    if check_embedded_rasters:
-        after_svg, svg_raster_match = _strip_svg_embedded_raster_metadata(
-            after_html,
-            keep_standard=keep_standard,
-            strip=strip_embedded_rasters,
-        )
-    else:
-        after_svg, svg_raster_match = after_html, None
-    if svg_raster_match is not None:
-        signals.append("svg_embedded_raster_metadata")
-        for k, v in svg_raster_match.c2pa_info.items():
+    after_svg, svg_res = _inspect_and_strip_svg_outside_fences(
+        after_html,
+        source=source,
+        keep_standard=keep_standard,
+        strip=strip_svg,
+        check_embedded_rasters=check_embedded_rasters,
+    )
+    if svg_res.signals:
+        signals.extend(svg_res.signals)
+        for k, v in svg_res.c2pa_info.items():
             c2pa_info.setdefault(k, v)
-        for k, v in _svg_embedded_marker_dict(
-            svg_raster_match.image_count,
-            svg_raster_match.formats,
-            {},
-            svg_raster_match.embedded_markers,
-        ).items():
+        for k, v in svg_res.markers.items():
             markers.setdefault(k, v)
+    for caveat in svg_res.caveats:
+        if caveat not in caveats:
+            caveats.append(caveat)
 
-    vsrmark_match = _detect_vsrmark(after_svg)
     vsrmark_payload: str | None = None
     vsrmark_indices: frozenset[int] = frozenset()
+    vsrmark_match = _detect_vsrmark(after_svg)
     if vsrmark_match is not None:
         vsrmark_payload = vsrmark_match.payload
         vsrmark_indices = vsrmark_match.indices
@@ -2437,23 +2404,21 @@ def _inspect_and_strip_text(
         if key in c2pa_info:
             markers[f"c2pa_{key}"] = str(c2pa_info[key])
 
-    has_c2pa_or_vsrmark = any(
+    has_c2pa_or_vsrmark = svg_res.asserts_ai or any(
         sig in signals
         for sig in (
             "c2pa_text_manifest_wrapper",
             "c2pa_ascii_armor",
             "c2pa_html_head",
-            "svg_embedded_raster_metadata",
             "vsrmark",
             "innamark_whitespace",
         )
     )
+    has_other_ai_signal = any(sig not in SVG_SIGNAL_NAMES for sig in signals)
     has_any_signal = bool(signals)
     platform = _platform_from_c2pa_info(c2pa_info)
-    if platform is None and svg_raster_match is not None:
-        from remove_ai_watermarks.metadata import platform_from_container_metadata
-
-        platform = platform_from_container_metadata(svg_raster_match.embedded_markers)
+    if platform is None and svg_res.platform_hint is not None:
+        platform = svg_res.platform_hint
     if platform is None and vsrmark_match is not None:
         platform = "VSRMark (com.cognitive-proof.vsrmark.1)"
     elif platform is None and innamark_payload is not None:
@@ -2462,7 +2427,7 @@ def _inspect_and_strip_text(
     if has_c2pa_or_vsrmark:
         is_ai: Literal[True] | None = True
         confidence: Literal["high", "medium", "unknown"] = "high"
-    elif has_any_signal:
+    elif has_other_ai_signal:
         is_ai = True
         confidence = "medium"
     else:
@@ -2485,14 +2450,17 @@ def _inspect_and_strip_text(
         stego_codepoint_count=total_stego_cp,
         caveats=tuple(caveats),
     )
-    surviving_raster_markers = svg_raster_match.surviving_markers if svg_raster_match is not None else {}
-    return report, bom + cleaned_text, surviving_raster_markers
+    return report, bom + cleaned_text, dict(svg_res.surviving_markers)
 
 
 def identify_text(text_or_path: str | Path) -> TextProvenanceReport:
     """Inspect a text string or text file for C2PA wrappers and character steganography."""
     source, text = _read_text_input(text_or_path)
-    report, _, _ = _inspect_and_strip_text(text, source=source, strip_embedded_rasters=False)
+    report, _, _ = _inspect_and_strip_text(
+        text,
+        source=source,
+        strip_svg=False,
+    )
     return report
 
 
@@ -2502,18 +2470,18 @@ def remove_text_metadata(
     *,
     keep_standard: bool = True,
 ) -> TextMetadataResult:
-    """Strip C2PA text/HTML wrappers, embedded SVG raster AI metadata, VSRMark, and steganography.
+    """Strip C2PA text/HTML/SVG wrappers, SVG AI metadata, embedded raster AI metadata, VSRMark, and steganography.
 
     Preserves supported Unicode shaping controls, including ZWJ in Devanagari
     standalone half forms, legacy Malayalam chillus, and explicit Saurashtra conjuncts.
     """
     source, resolved_output, text = _prepare_text_io(text_or_path, output_path)
 
-    before_report, cleaned_text, surviving_raster_markers = _inspect_and_strip_text(
+    before_report, cleaned_text, surviving_svg_markers = _inspect_and_strip_text(
         text,
         source=source,
         keep_standard=keep_standard,
-        strip_embedded_rasters=True,
+        strip_svg=True,
     )
     if cleaned_text == text and not before_report.has_ai_metadata:
         remaining_markers = dict(before_report.metadata_markers)
@@ -2522,10 +2490,10 @@ def remove_text_metadata(
         # avoid re-decoding/re-scanning them on disk and merge any unstrippable survivors.
         after_report, _, _ = _inspect_and_strip_text(
             cleaned_text,
-            strip_embedded_rasters=False,
+            strip_svg=False,
             check_embedded_rasters=False,
         )
-        remaining_markers = {**after_report.metadata_markers, **surviving_raster_markers}
+        remaining_markers = {**after_report.metadata_markers, **surviving_svg_markers}
     if not remaining_markers:
         _write_output_text(resolved_output, cleaned_text)
 
@@ -2548,7 +2516,7 @@ _BLOCK_SPAN_RE = re.compile(
     r"(?:(?<=~)|(?=[^`\n]*$))[^\n]*(?:\n|\Z)"
     r"[\s\S]*?(?:^[ \t]*(?P=fence)(?P=fence_char)*[ \t]*$|\Z))"
     r"|(?P<math_block>\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])"
-    r"|(?P<html_block><(?P<block_tag>script|style|pre|code|head|svg|math)\b[^>]*>[\s\S]*?"
+    r"|(?P<html_block><(?P<block_tag>(?:[A-Za-z_][\w.-]*:)?(?:script|style|pre|code|head|svg|math))\b[^>]*>[\s\S]*?"
     r"</(?P=block_tag)\s*>)"
     r"|(?P<markdown_structure>^(?:[ \t]*#{1,6}[ \t]+[^\n]+|[ \t]*\|[^\n]+\|[ \t]*(?=\n|$)"
     r"|[ \t]*\[[^\]]+\]:[ \t]+\S+[^\n]*"
@@ -8548,6 +8516,90 @@ def _native_number(match: re.Match[str]) -> str:
     return f"{whole}.{match['fraction']}" if match["fraction"] else whole
 
 
+_NATIVE_SMALL_CARDINAL_WORDS: dict[str, str] = {
+    **{word: value for word, value in _WORD_NUMBERS.items() if int(value) <= 50},
+    "ноль": "0",
+    "один": "1",
+    "одна": "1",
+    "одно": "1",
+    "одного": "1",
+    "одной": "1",
+    "два": "2",
+    "две": "2",
+    "двух": "2",
+    "три": "3",
+    "трёх": "3",
+    "трех": "3",
+    "четыре": "4",
+    "четырёх": "4",
+    "четырех": "4",
+    "пять": "5",
+    "пяти": "5",
+    "шесть": "6",
+    "шести": "6",
+    "семь": "7",
+    "семи": "7",
+    "восемь": "8",
+    "восьми": "8",
+    "девять": "9",
+    "девяти": "9",
+    "десять": "10",
+    "десяти": "10",
+    "двенадцать": "12",
+    "двенадцати": "12",
+    "пятнадцать": "15",
+    "пятнадцати": "15",
+    "двадцать": "20",
+    "двадцати": "20",
+    "тридцать": "30",
+    "тридцати": "30",
+    "сорок": "40",
+    "сорока": "40",
+    "пятьдесят": "50",
+    "пятидесяти": "50",
+    "eins": "1",
+    "zwei": "2",
+    "drei": "3",
+    "vier": "4",
+    "fünf": "5",
+    "sechs": "6",
+    "sieben": "7",
+    "acht": "8",
+    "neun": "9",
+    "zehn": "10",
+    "zwölf": "12",
+    "fünfzehn": "15",
+    "zwanzig": "20",
+    "dreißig": "30",
+    "dos": "2",
+    "tres": "3",
+    "cuatro": "4",
+    "cinco": "5",
+    "diez": "10",
+    "veinte": "20",
+    "treinta": "30",
+    "due": "2",
+    "tre": "3",
+    "quattro": "4",
+    "cinque": "5",
+    "dieci": "10",
+    "venti": "20",
+    "trenta": "30",
+    "deux": "2",
+    "trois": "3",
+    "quatre": "4",
+    "cinq": "5",
+    "dix": "10",
+    "vingt": "20",
+    "trente": "30",
+}
+_NATIVE_SMALL_CARDINAL_VALUES: frozenset[str] = frozenset(_NATIVE_SMALL_CARDINAL_WORDS.values())
+_NATIVE_SMALL_CARDINAL_RE = re.compile(
+    r"\b(" + "|".join(sorted(_NATIVE_SMALL_CARDINAL_WORDS, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+
+
 def _normalize_native_digits(text: str) -> Counter[str]:
     """Count the numbers of a text, as ``_native_number`` reads them."""
     return Counter(_native_number(match) for match in _NATIVE_DIGIT_RE.finditer(text))
@@ -8569,32 +8621,40 @@ def _unscale_numbers(
     return +missing, +extra
 
 
+def _native_small_cardinals(text: str) -> Counter[str]:
+    return Counter(_NATIVE_SMALL_CARDINAL_WORDS[m.lower()] for m in _NATIVE_SMALL_CARDINAL_RE.findall(text))
+
+
 def _verify_native_raiw_facts(source_text: str, candidate_text: str) -> bool:
     """Verify concrete facts (digits, dates, URLs, ALL-CAPS terms) for trained RAIW models.
 
     Unlike ``verify_text_rewrite_facts`` (built for untrusted generic models), this allows
-    natural paraphrases such as ``one repo -> a single repo`` or ``stop sitting -> don't sit``
-    while still rejecting dropped or hallucinated numerals, dates, URLs, or ALL-CAPS tokens.
+    natural paraphrases such as ``one repo -> a single repo``, ``five -> 5``, or ``3 -> three``
+    while rejecting dropped or hallucinated numerals, dates, URLs, or ALL-CAPS tokens.
     """
     src_digits = _normalize_native_digits(source_text)
     cand_digits = _normalize_native_digits(candidate_text)
     missing, extra = _unscale_numbers(src_digits - cand_digits, cand_digits - src_digits, source_text, candidate_text)
-    if missing:
-        return False
-    extra_digits = sum(extra.values())
-    written = sum(len(pattern.findall(source_text)) for pattern in (_NATIVE_WRITTEN_NUM_RE, _RUSSIAN_NUMERAL_RE))
-    if extra_digits > written:
-        return False
+    src_small = _native_small_cardinals(source_text)
+    cand_small = _native_small_cardinals(candidate_text)
+    for num, missing_count in missing.items():
+        if num not in _NATIVE_SMALL_CARDINAL_VALUES or cand_small[num] < missing_count:
+            return False
+    for num, extra_count in extra.items():
+        if num not in _NATIVE_SMALL_CARDINAL_VALUES or src_small[num] < extra_count:
+            return False
     src_months = {m[:3].lower() for m in _NATIVE_MONTH_RE.findall(source_text)}
     if src_months:
         cand_months = {m[:3].lower() for m in _NATIVE_MONTH_RE.findall(candidate_text)}
         if not src_months.issubset(cand_months):
             return False
     src_urls = set(_NATIVE_URL_RE.findall(source_text))
-    if src_urls and not src_urls.issubset(set(_NATIVE_URL_RE.findall(candidate_text))):
+    cand_urls = set(_NATIVE_URL_RE.findall(candidate_text))
+    if src_urls != cand_urls:
         return False
     src_caps = set(_NATIVE_ALL_CAPS_RE.findall(source_text))
-    return not src_caps or src_caps.issubset(set(_NATIVE_ALL_CAPS_RE.findall(candidate_text)))
+    cand_caps = set(_NATIVE_ALL_CAPS_RE.findall(candidate_text))
+    return src_caps == cand_caps
 
 
 _MD_LINE_PREFIX_RE = re.compile(
@@ -8869,6 +8929,16 @@ def _apply_local_rewrite_guard(
     return _guard_local_rewrite_candidate(passage, masked_passage, factual_spans, candidate, validator)
 
 
+class _PlaceholderMismatchError(RuntimeError):
+    """Raised when every rewrite attempt drops, duplicates, or invents protected placeholders."""
+
+
+def _has_exact_placeholders(masked_passage: str, candidate: str) -> bool:
+    return sorted(_PLACEHOLDER_LIKE_RE.findall(candidate.strip())) == sorted(
+        _PLACEHOLDER_LIKE_RE.findall(masked_passage)
+    )
+
+
 def build_text_api_rewriter(
     *,
     base_url: str,
@@ -8877,38 +8947,95 @@ def build_text_api_rewriter(
     max_completion_tokens: int = 1024,
     timeout: float = 60.0,
     completion_token_field: Literal["max_completion_tokens", "max_tokens"] | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    seed: int | None = None,
 ) -> Callable[[str], str]:
     """Build an explicitly configured API rewriter with the shared local guards.
 
-    Pass the callable as ``remove_text_invisible(rewriter=...)``. Each invocation
-    makes one Chat Completions POST, with no transport or quality retries.
-    An outer ``rewrite_validator`` can invoke it again under the existing retry
-    policy. Local processing remains the default. Guard acceptance does not
-    certify full meaning preservation or absence of a provider watermark.
+    Pass the callable as ``remove_text_invisible(rewriter=...)``. For generic
+    models, each invocation makes one Chat Completions POST with fact masking
+    and no transport or quality retries. For fine-tuned RAIW rewriter models
+    (``raiw-text-rewriter*`` or ``ai-text-humanizer``), it uses the native
+    unmasked user-folded prompt, ``1.0 / 0.95`` sampling defaults, up to 3
+    anti-copy/guard attempts, and ``_verify_native_raiw_facts``. Local
+    processing remains the default. Guard acceptance does not certify full
+    meaning preservation or absence of a provider watermark.
     """
     from remove_ai_watermarks.text_api import build_chat_completion_client
 
-    client = build_chat_completion_client(
-        base_url=base_url,
-        model=model,
-        api_key=api_key,
-        max_completion_tokens=max_completion_tokens,
-        timeout=timeout,
-        completion_token_field=completion_token_field,
-    )
-
-    def rewrite_api(passage: str) -> str:
-        masked, facts = _mask_local_rewrite_facts(passage)
-        candidate = client(
-            [{"role": "system", "content": _TEXT_REWRITE_SYSTEM_PROMPT}, {"role": "user", "content": masked}]
+    native_factual = _is_raiw_rewriter_model(model)
+    if not native_factual:
+        client = build_chat_completion_client(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            max_completion_tokens=max_completion_tokens,
+            timeout=timeout,
+            completion_token_field=completion_token_field,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
         )
-        checked = _guard_local_rewrite_candidate(passage, masked, facts, candidate, None)
-        if checked is None:
-            log.warning("Text API candidate failed the shared local acceptance guard.")
-            raise RuntimeError("Text API rewrite failed the shared local acceptance checks.")
-        return checked
 
-    return rewrite_api
+        def rewrite_api(passage: str) -> str:
+            masked, facts = _mask_local_rewrite_facts(passage)
+            candidate = client(
+                [{"role": "system", "content": _TEXT_REWRITE_SYSTEM_PROMPT}, {"role": "user", "content": masked}]
+            )
+            checked = _guard_local_rewrite_candidate(passage, masked, facts, candidate, None)
+            if checked is None:
+                log.warning("Text API candidate failed the shared local acceptance guard.")
+                raise RuntimeError("Text API rewrite failed the shared local acceptance checks.")
+            return checked
+
+        return rewrite_api
+
+    default_temp, default_top_p = _local_rewrite_sampling(True)
+    base_temp = default_temp if temperature is None else temperature
+    effective_top_p = default_top_p if top_p is None else top_p
+
+    def rewrite_native_api(passage: str) -> str:
+        prompt_text = _native_prompt_for_passage(_TEXT_REWRITE_RAIW_SYSTEM_PROMPT, passage)
+        messages = [{"role": "user", "content": f"{prompt_text}\n\n{passage}"}]
+        has_placeholders = bool(_PLACEHOLDER_TOKEN_RE.search(passage))
+        placeholder_failures = 0
+        best_fallback: tuple[float, str] | None = None
+        for attempt in range(3):
+            attempt_temp = _local_rewrite_attempt_temperature(
+                base_temp, attempt, has_fallback=best_fallback is not None
+            )
+            attempt_client = build_chat_completion_client(
+                base_url=base_url,
+                model=model,
+                api_key=api_key,
+                max_completion_tokens=max_completion_tokens,
+                timeout=timeout,
+                completion_token_field=completion_token_field,
+                temperature=attempt_temp,
+                top_p=effective_top_p,
+                seed=None if seed is None else seed + attempt,
+            )
+            candidate = attempt_client(messages)
+            if has_placeholders and not _has_exact_placeholders(passage, candidate):
+                placeholder_failures += 1
+                continue
+            checked = _apply_local_rewrite_guard(passage, passage, {}, candidate, None, native_factual=True)
+            if checked is not None:
+                accepted, best_fallback = _accept_or_record_anticopy(
+                    passage, checked, native_factual=True, best_fallback=best_fallback
+                )
+                if accepted is not None:
+                    return accepted
+        if best_fallback is not None:
+            return best_fallback[1]
+        if has_placeholders and placeholder_failures == 3:
+            raise _PlaceholderMismatchError("Text API rewrite dropped or altered protected placeholders.")
+        log.warning("Text API native RAIW candidate failed acceptance checks after 3 attempts.")
+        raise RuntimeError("Text API rewrite failed the shared local acceptance checks.")
+
+    cast("Any", rewrite_native_api)._raiw_native = True
+    return rewrite_native_api
 
 
 _LOCAL_REWRITE_MAX_NEW_TOKENS = 2000
@@ -8947,18 +9074,29 @@ def _uses_user_folded_system_prompt(tokenizer: Any) -> bool:
     if isinstance(template, str) and "<|turn>" in template:
         return True
     name = str(getattr(tokenizer, "name_or_path", "") or "").lower()
-    return any(marker in name for marker in ("raiw-text-rewriter-12b", "gemma-4", "gemma4"))
+    return any(
+        marker in name
+        for marker in ("raiw-text-rewriter-12b", "raiw-text-rewriter-4b", "ai-text-humanizer", "gemma-4", "gemma4")
+    )
+
+
+def _native_prompt_for_passage(system_prompt: str, masked_passage: str) -> str:
+    """Append placeholder-preservation guidance only when protected-span tokens are present."""
+    if system_prompt == _TEXT_REWRITE_RAIW_SYSTEM_PROMPT and _PLACEHOLDER_TOKEN_RE.search(masked_passage):
+        return system_prompt + _TEXT_REWRITE_RAIW_PLACEHOLDER_SUFFIX
+    return system_prompt
 
 
 def _render_local_rewrite_prompt(tokenizer: Any, system_prompt: str, masked_passage: str) -> tuple[str, bool]:
     """Render a ChatML prompt with thinking disabled, falling back to plain text."""
+    effective_prompt = _native_prompt_for_passage(system_prompt, masked_passage)
     if _uses_user_folded_system_prompt(tokenizer):
-        messages = [{"role": "user", "content": f"{system_prompt}\n\n{masked_passage}"}]
+        messages = [{"role": "user", "content": f"{effective_prompt}\n\n{masked_passage}"}]
     else:
-        messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": masked_passage}]
+        messages = [{"role": "system", "content": effective_prompt}, {"role": "user", "content": masked_passage}]
     uses_chat_template = bool(getattr(tokenizer, "chat_template", None))
     if not uses_chat_template:
-        return f"{system_prompt}\n\nPassage:\n{masked_passage}\n\nRewritten passage:\n", False
+        return f"{effective_prompt}\n\nPassage:\n{masked_passage}\n\nRewritten passage:\n", False
     try:
         prompt = tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
@@ -8969,7 +9107,9 @@ def _render_local_rewrite_prompt(tokenizer: Any, system_prompt: str, masked_pass
 
 
 _RAIW_ANTICOPY_MIN_WORDS = 40
+_RAIW_ANTICOPY_MIN_CJK_CHARS = 80
 _RAIW_ANTICOPY_MAX_TRIGRAM_JACCARD = 0.42
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
 
 
 def _local_rewrite_sampling(native_factual: bool) -> tuple[float, float]:
@@ -8978,18 +9118,30 @@ def _local_rewrite_sampling(native_factual: bool) -> tuple[float, float]:
 
 
 def _local_rewrite_attempt_temperature(temperature: float, attempt: int, *, has_fallback: bool) -> float:
-    """Bump sampling temperature slightly on anti-copy retries while capping at 1.08."""
-    return min(1.08, round(temperature + 0.04 * attempt, 4)) if has_fallback else temperature
+    """Bump temperature up on anti-copy retries; step down on factual/completion retries."""
+    if has_fallback:
+        return min(1.08, round(temperature + 0.04 * attempt, 4))
+    if attempt > 0:
+        return max(0.6, round(temperature - 0.18 * attempt, 4))
+    return temperature
 
 
 def _rewrite_trigram_jaccard(source: str, candidate: str) -> float:
-    """Return word-level 3-gram Jaccard similarity between ``source`` and ``candidate``."""
+    """Return word-level 3-gram Jaccard similarity, or character 3-gram Jaccard for CJK."""
     src_words = source.lower().split()
     cand_words = candidate.lower().split()
-    if len(src_words) < 3 or len(cand_words) < 3:
-        return 0.0
-    src_trigrams = set(zip(src_words, src_words[1:], src_words[2:], strict=False))
-    cand_trigrams = set(zip(cand_words, cand_words[1:], cand_words[2:], strict=False))
+    if len(src_words) < _RAIW_ANTICOPY_MIN_WORDS and len(_CJK_CHAR_RE.findall(source)) >= _RAIW_ANTICOPY_MIN_CJK_CHARS:
+        src_chars = re.sub(r"\s+", "", source)
+        cand_chars = re.sub(r"\s+", "", candidate)
+        if len(src_chars) < 3 or len(cand_chars) < 3:
+            return 0.0
+        src_trigrams: set[Any] = {src_chars[i : i + 3] for i in range(len(src_chars) - 2)}
+        cand_trigrams: set[Any] = {cand_chars[i : i + 3] for i in range(len(cand_chars) - 2)}
+    else:
+        if len(src_words) < 3 or len(cand_words) < 3:
+            return 0.0
+        src_trigrams = set(zip(src_words, src_words[1:], src_words[2:], strict=False))
+        cand_trigrams = set(zip(cand_words, cand_words[1:], cand_words[2:], strict=False))
     union = src_trigrams | cand_trigrams
     return len(src_trigrams & cand_trigrams) / len(union) if union else 0.0
 
@@ -9002,7 +9154,13 @@ def _accept_or_record_anticopy(
     best_fallback: tuple[float, str] | None,
 ) -> tuple[str | None, tuple[float, str] | None]:
     """Return ``(accepted, best_fallback)``; retry native RAIW rewrites that copy too closely."""
-    if not native_factual or len(passage.split()) < _RAIW_ANTICOPY_MIN_WORDS:
+    if not native_factual:
+        return checked, best_fallback
+    long_enough = (
+        len(passage.split()) >= _RAIW_ANTICOPY_MIN_WORDS
+        or len(_CJK_CHAR_RE.findall(passage)) >= _RAIW_ANTICOPY_MIN_CJK_CHARS
+    )
+    if not long_enough:
         return checked, best_fallback
     jaccard = _rewrite_trigram_jaccard(passage, checked)
     if jaccard < _RAIW_ANTICOPY_MAX_TRIGRAM_JACCARD:
@@ -9030,6 +9188,8 @@ def _build_mlx_lm_rewriter(
         prompt, _ = _render_local_rewrite_prompt(tokenizer, system_prompt, masked)
         max_new = max(64, min(_LOCAL_REWRITE_MAX_NEW_TOKENS, len(tokenizer.encode(prompt)) * 2))
         best_fallback: tuple[float, str] | None = None
+        has_placeholders = bool(_PLACEHOLDER_TOKEN_RE.search(masked))
+        placeholder_failures = 0
         for attempt in range(3):
             mx.random.seed(seed + attempt)
             attempt_temp = _local_rewrite_attempt_temperature(
@@ -9042,15 +9202,23 @@ def _build_mlx_lm_rewriter(
                 tokenizer,
                 prompt=prompt,
                 max_tokens=max_new,
-                sampler=make_sampler(temp=attempt_temp, top_p=top_p),
+                sampler=make_sampler(
+                    temp=attempt_temp,
+                    top_p=top_p,
+                    top_k=64 if native_factual else 0,
+                ),
                 **generation_options,
             ):
                 pieces.append(response.text)
                 finish_reason = response.finish_reason
             if finish_reason != "stop":
                 continue
+            raw_candidate = "".join(pieces)
+            if has_placeholders and not _has_exact_placeholders(masked, raw_candidate):
+                placeholder_failures += 1
+                continue
             checked = _apply_local_rewrite_guard(
-                passage, masked, facts, "".join(pieces), validator, native_factual=native_factual
+                passage, masked, facts, raw_candidate, validator, native_factual=native_factual
             )
             if checked is not None:
                 accepted, best_fallback = _accept_or_record_anticopy(
@@ -9060,6 +9228,10 @@ def _build_mlx_lm_rewriter(
                     return accepted
         if best_fallback is not None:
             return best_fallback[1]
+        if has_placeholders and placeholder_failures == 3:
+            raise _PlaceholderMismatchError(
+                "Text rewrite dropped or altered protected placeholders after 3 MLX attempts."
+            )
         raise RuntimeError("Text rewrite failed completion, language or acceptance checks after 3 MLX attempts.")
 
     return rewrite
@@ -9096,6 +9268,8 @@ def _build_local_lm_rewriter(
         input_len = int(inputs["input_ids"].shape[1])
         max_new = max(64, min(_LOCAL_REWRITE_MAX_NEW_TOKENS, input_len * 2))
         best_fallback: tuple[float, str] | None = None
+        has_placeholders = bool(_PLACEHOLDER_TOKEN_RE.search(masked_passage))
+        placeholder_failures = 0
         for attempt in range(3):
             cast("Any", torch).manual_seed(seed + attempt)
             attempt_temp = _local_rewrite_attempt_temperature(
@@ -9120,6 +9294,9 @@ def _build_local_lm_rewriter(
             if len(new_tokens) >= max_new and int(new_tokens[-1]) not in stop_ids:
                 continue
             decoded = str(tokenizer.decode(new_tokens, skip_special_tokens=True)).strip()
+            if has_placeholders and not _has_exact_placeholders(masked_passage, decoded):
+                placeholder_failures += 1
+                continue
             checked = _apply_local_rewrite_guard(
                 passage, masked_passage, factual_spans, decoded, validator, native_factual=native_factual
             )
@@ -9131,6 +9308,8 @@ def _build_local_lm_rewriter(
                     return accepted
         if best_fallback is not None:
             return best_fallback[1]
+        if has_placeholders and placeholder_failures == 3:
+            raise _PlaceholderMismatchError("Text rewrite dropped or altered protected placeholders after 3 attempts.")
         raise RuntimeError(
             "Text rewrite failed completeness, extent, fact, script, language, placeholder, "
             "non-identity or validator checks after 3 attempts."
@@ -9205,19 +9384,26 @@ def _rewrite_paragraph_cluster(
     leading_ws = templated[: len(templated) - len(templated.lstrip())]
     trailing_ws = templated[len(templated.rstrip()) :]
     core_text = templated.strip()
-    if len(core_text) > _LOCAL_REWRITE_MAX_CHUNK_CHARS:
-        sub_chunks = _split_long_passage_chunks(core_text)
-        rewritten_pieces = [rewriter(chunk).strip() for chunk in sub_chunks]
-        if any(not piece for piece in rewritten_pieces):
-            raise RuntimeError("Text rewriter returned empty prose.")
-        rewritten_core = " ".join(rewritten_pieces)
-    else:
-        rewritten_core = rewriter(core_text).strip()
-    if not rewritten_core:
+    try:
+        if len(core_text) > _LOCAL_REWRITE_MAX_CHUNK_CHARS:
+            sub_chunks = _split_long_passage_chunks(core_text)
+            rewritten_pieces = [rewriter(chunk).strip() for chunk in sub_chunks]
+            if any(not piece for piece in rewritten_pieces):
+                raise RuntimeError("Text rewriter returned empty prose.")
+            rewritten_core = " ".join(rewritten_pieces)
+        else:
+            rewritten_core = rewriter(core_text).strip()
+    except _PlaceholderMismatchError:
+        if not placeholders:
+            raise
+        rewritten_core = ""
+    if not rewritten_core and not placeholders:
         raise RuntimeError("Text rewriter returned empty prose.")
     rewritten_core = _repair_placeholder_brackets(core_text, rewritten_core)
 
-    if not placeholders or _keeps_placeholder_layout(core_text, rewritten_core, [token for token, _ in placeholders]):
+    if rewritten_core and (
+        not placeholders or _keeps_placeholder_layout(core_text, rewritten_core, [token for token, _ in placeholders])
+    ):
         restored = rewritten_core
         for token, original_text in placeholders:
             restored = restored.replace(token, original_text)
@@ -9418,7 +9604,9 @@ def remove_text_invisible(
     rewritten_characters = 0
 
     block_kinds = {"fenced_code", "math_block", "html_block", "markdown_structure", "list_marker", "whitespace"}
-    merge_para_ws = rewriter is None and not allow_partial and _is_raiw_rewriter_model(resolved_model)
+    merge_para_ws = not allow_partial and (
+        (rewriter is None and _is_raiw_rewriter_model(resolved_model)) or bool(getattr(rewriter, "_raiw_native", False))
+    )
     pending_ws: list[TextSpan] = []
 
     def _flush_cluster() -> None:

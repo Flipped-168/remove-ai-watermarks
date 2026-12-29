@@ -497,9 +497,18 @@ remove-ai-watermarks text identify article.md --json
   matching bytes are forgeable and do not establish provider attribution;
 - Unicode Tags (`U+E0000`..`U+E007F`) and zero-width / Variation Selector
   steganography;
-- Embedded base64 rasters (`data:image/{jpeg,png,webp,gif};base64,...`) with
-  C2PA or AI metadata inside SVG `<image>` / `<feImage>` elements (also
-  supported directly by `remove-ai-watermarks metadata file.svg --check/--remove`).
+- SVG provenance (also supported directly by `remove-ai-watermarks identify file.svg`
+  and `remove-ai-watermarks metadata file.svg --check/--remove`): C2PA 2.x
+  Appendix A.3.3 `<metadata><c2pa:manifest>`, `<metadata>` XMP/IPTC/TC260/remote
+  C2PA declarations, and embedded base64 rasters (`jpeg`/`png`/`webp`/`gif`/
+  `avif`/`heic`/`heif`/`jxl`/`tiff` plus nested `svg+xml`) inside `<image>`,
+  `<feImage>`, CSS `url(...)`, and `<foreignObject><img>`. For hybrid SVGs
+  carrying embedded base64 rasters (such as Gemini `SVG_LAYERING`),
+  `remove-ai-watermarks visible`, `invisible`, and `all` clean the embedded
+  raster pixels in place (preserving RGBA alpha, dimensions, animated GIF
+  frames, and surrounding vector/text markup) and strip SVG and raster AI
+  metadata fail-closed; pure vector SVGs without embedded rasters skip pixel
+  passes cleanly under `all`.
 
 Check or strip deterministic text metadata and character steganography
 losslessly:
@@ -601,6 +610,13 @@ second rejection aborts before writing.
 With Ollama, `--rewrite-spans` sends each unlocked prose span as a single
 slot. The model can split or combine sentences within the span. The
 document fact check and exact protection of locked spans still apply.
+
+When `--rewriter-model` targets a fine-tuned RAIW model (`raiw-text-rewriter*`
+or `ai-text-humanizer`), both `--rewriter-backend api` (without
+`--verifier-model`) and `--rewriter-backend ollama` (without
+`--strict-residual` or `--rewrite-spans`) route through `build_text_api_rewriter`
+in native unmasked mode (`temperature = 1.0`, `top_p = 0.95`, user-folded
+prompt, paragraph merging, and native fact/anti-copy guards).
 The Ollama adapter preserves leading bold Markdown step labels and their
 spacing when it rewrites the text that follows them.
 Use the flag with `text invisible` or `text all --invisible`. It is
